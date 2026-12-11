@@ -39,7 +39,7 @@ SEC=$B/$NET/history/sections
 # rclone 1.60 fails on R2 (501 on HEAD ?versionId= after a PUT); 1.76 works.
 # --s3-no-check-bucket: an object-only token may not touch the bucket.
 RCLONE=${RCLONE:-$(command -v ~/bin/rclone || command -v rclone)}
-RC=("$RCLONE" -q --s3-no-check-bucket --s3-upload-cutoff 4G --s3-chunk-size 64M)
+RC=("$RCLONE" -q --s3-no-check-bucket --s3-upload-cutoff 4G --s3-chunk-size 64M --multi-thread-streams 8)
 
 # sha256 of a local file, read with O_DIRECT so the node's page cache stays
 lsha() { dd if="$1" iflag=direct bs=16M status=none | sha256sum | cut -c1-64; }
@@ -153,7 +153,7 @@ else
     rm -f "$WORK/base.sha"
     set -m
     (dd if="$base" iflag=direct bs=16M status=none | tee >(sha256sum | cut -c1-64 >"$WORK/base.sha") |
-      "${RC[@]}" rcat --s3-upload-concurrency 4 "$BD/${base##*/}") &
+      "${RC[@]}" rcat --s3-upload-concurrency 16 "$BD/${base##*/}") &
     job=$!
     set +m
     why=
