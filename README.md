@@ -38,7 +38,7 @@ Flags: header of `src/bin/defi-node.rs`. `--snap` is read only when DB has no MA
 Public bucket: `https://pub-afa167e956d842b1906fe3338b43f643.r2.dev` (r2.dev: rate limited; no listing, read `MANIFEST.txt`).
 
 - `MANIFEST.txt`: every object, `key size sha256 date what`.
-- `mainnet/base-<H>/`: a db at block H. `MANIFEST` (12 B), `base-<H 20 digits>.bin` (about 66 GB), `top-<H>.bin`, `basetime-<H>`, `SHA256SUMS`, `DONE` (written last; no DONE = incomplete). Newest 3 kept, one new per day.
+- `mainnet/base-<H>/`: a db at block H. `MANIFEST` (12 B), `base-<H 20 digits>.bin` (about 66 GB), `top-<H>.bin`, `basetime-<H>`, `node-gas.txt` (gas of the 1024 blocks up to H: the gas clock seed needs it), `SHA256SUMS`, `DONE` (written last; no DONE = incomplete). Newest 3 kept, one new per day. First: base-102803520.
 - `mainnet/history/sections/`: sealed archive log sections `log-<first block>.{wal,idx}` + `SHA256SUMS`. Only for `--archive-dir` history reads; not needed to bootstrap.
 
 Bootstrap:
@@ -53,7 +53,7 @@ curl -s $U/mainnet/base-$H/SHA256SUMS | sha256sum -c -
 cd .. && target/release/defi-node node --native --net mainnet --allow-mainnet --snap NONE --db DB
 ```
 
-The node fetches the blocks after H over P2P and executes them. Snapshots are made by `scripts/upload-snapshots.sh` on a running archive node (timer, every 10 min).
+The node fetches the blocks after H over P2P and executes them. Measured (2026-12-11, 12 cores, 22 GB RAM): download about 40 MB/s with 3 drops for the 66 GB base, open 10 s, gas clock seed 4.5 min, 25k blocks backfilled in 16 s and executed in a few minutes, then healthy at the head. Snapshots are made by `scripts/upload-snapshots.sh` on a running archive node (timer, every 10 min).
 
 ## Library use
 
