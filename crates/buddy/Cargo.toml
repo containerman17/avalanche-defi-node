@@ -1,0 +1,16 @@
+[package]
+name = "adn-buddy"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE.md"
+repository = "https://github.com/containerman17/avalanche-defi-node"
+
+[dependencies]
+sae = { package = "adn-sae", path = "../sae" }
+alloy-primitives = { version = "1", features = ["std", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+anyhow = "1"
+libc = "0.2"
+alloy-rlp = "0.3"
+secp256k1 = { version = "0.31", features = ["recovery"] }

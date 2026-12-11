@@ -1,0 +1,9 @@
+[package]
+name = "adn-scheduler"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE.md"
+repository = "https://github.com/containerman17/avalanche-defi-node"
+description = "WHEN and TO WHOM for the block puller and the tx pusher, from one model of the proposervm slot"
+
+[dependencies]

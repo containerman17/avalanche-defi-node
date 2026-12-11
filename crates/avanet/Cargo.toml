@@ -1,0 +1,23 @@
+[package]
+name = "adn-avanet"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE.md"
+repository = "https://github.com/containerman17/avalanche-defi-node"
+description = "Avalanche p2p transport for a non-validator peer (Fuji first)"
+
+[dependencies]
+# TLS 1.3 client, sans-IO state machine (we drive the sockets ourselves)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# ECDSA P-256 key, IP signature, SHA-256, TLS signature checks (also rustls's crypto provider)
+ring = "0.17"
+# BLS12-381 proof-of-possession signature over the signed IP
+blst = "0.3"
+# inbound compressed_zstd messages
+zstd = { version = "0.13", default-features = false }
+# epoll event loop
+mio = { version = "1", features = ["os-poll", "net"] }
+# node ID = RIPEMD-160(SHA-256(cert))
+ripemd = "0.2"
+# getsockopt TCP_INFO (round trip per connection)
+libc = "0.2"

@@ -1,0 +1,16 @@
+[package]
+name = "adn-block"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE.md"
+repository = "https://github.com/containerman17/avalanche-defi-node"
+
+[dependencies]
+alloy-primitives = { version = "1.6", features = ["rlp", "asm-keccak"] }
+alloy-rlp = "0.3"
+bytes = "1"
+memmap2 = "0.9"
+libc = "0.2"
+rayon = "1"
+secp256k1 = { version = "0.31", features = ["recovery"] }
+sha2 = "0.10"

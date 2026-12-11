@@ -1,0 +1,22 @@
+[package]
+name = "adn-sae"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE.md"
+repository = "https://github.com/containerman17/avalanche-defi-node"
+
+[dependencies]
+block = { package = "adn-block", path = "../block" }
+exec = { package = "adn-exec", path = "../exec" }
+revm = { version = "43", features = ["std", "serde", "optional_balance_check", "optional_block_gas_limit", "optional_eip3607", "optional_no_base_fee"] }
+alloy-primitives = { version = "1", features = ["std", "map", "serde", "rlp", "asm-keccak"] }
+alloy-rlp = "0.3"
+alloy-trie = "0.9"
+alloy-consensus = { version = "2", features = ["std"] }
+alloy-eips = { version = "2", features = ["std"] }
+bytes = "1"
+serde_json = "1"
+anyhow = "1"
+ureq = { version = "2", features = ["json"] }
+bs58 = "0.5"
+flate2 = "1"

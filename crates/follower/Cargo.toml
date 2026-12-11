@@ -1,0 +1,25 @@
+[package]
+name = "adn-follower"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE.md"
+repository = "https://github.com/containerman17/avalanche-defi-node"
+description = "Native follower: P-Chain, C-Chain Snowman engine as a non-validator, backfill, discovery, tx out"
+
+[dependencies]
+avanet = { package = "adn-avanet", path = "../avanet" }
+pchain = { package = "adn-pchain", path = "../pchain" }
+snowman = { package = "adn-snowman", path = "../snowman" }
+scheduler = { package = "adn-scheduler", path = "../scheduler" }
+libc = "0.2"
+buddy = { package = "adn-buddy", path = "../buddy" }
+sae = { package = "adn-sae", path = "../sae" }
+node = { package = "adn-node", path = "../node" }
+alloy-primitives = { version = "1", features = ["std"] }
+anyhow = "1"
+sha2 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[dev-dependencies]
+store = { package = "adn-store", path = "../store" }
+serde_json = "1"
