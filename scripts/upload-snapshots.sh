@@ -4,7 +4,8 @@
 #  1. every sealed log section (.wal + .idx, db dir and archive dir) not in the bucket yet
 #     goes to <NET>/history/sections/ (never the open log)
 #  2. the committed base goes to <NET>/base-<H>/ unless that dir has DONE: MANIFEST, top,
-#     basetime (when present), base, SHA256SUMS, then DONE last. A fold during the upload
+#     basetime (when present), node-gas.txt (gas of the last 1024 blocks), base, SHA256SUMS,
+#     then DONE last. A fold during the upload
 #     or a node that falls behind discards the dir; the next run retries.
 #  3. complete bases beyond the newest KEEP_BASES are deleted
 #  4. MANIFEST.txt (bucket root) and sections/SHA256SUMS get a line per new object
@@ -148,6 +149,11 @@ else
     st=$(put "$top" "$BD/${top##*/}") || exit 1
     sbt=
     if [[ -e $bt ]]; then sbt=$(put "$bt" "$BD/${bt##*/}") || exit 1; fi
+    # a fresh node seeds its gas clock from the gas of the blocks just below H (node-gas.txt
+    # in the db dir, written by the node): without it, start stops with "cannot seed the gas clock"
+    awk -v h="$H" '$1 > h - 1024 && $1 <= h' "$DB/node-gas.txt" >"$WORK/node-gas.txt"
+    [[ $(tail -1 "$WORK/node-gas.txt" | cut -d' ' -f1) == "$H" ]] || discard "node-gas.txt has no line for $H"
+    sg=$(put "$WORK/node-gas.txt" "$BD/node-gas.txt") || exit 1
     # the base: one O_DIRECT read feeds the upload and the local sha256. rcat buffers chunk x
     # concurrency in RAM: 16M x 32 = 512 MB, under the unit's MemoryMax (64M x 16 hit it and
     # crawled); R2 is slow per stream, so many streams. 16M parts allow 160 GB.
@@ -180,7 +186,7 @@ else
     r=$(rsha "$BD/${base##*/}")
     [[ $r == "$sb" ]] || discard "base sha256 by download $r differs from $sb"
     log "CHECK $BD/${base##*/} full download sha256 equal ($((SECONDS - t0)) s)"
-    printf '%s  %s\n' "$sm" MANIFEST "$st" "${top##*/}" "$sb" "${base##*/}" >"$WORK/base.sums"
+    printf '%s  %s\n' "$sm" MANIFEST "$st" "${top##*/}" "$sb" "${base##*/}" "$sg" node-gas.txt >"$WORK/base.sums"
     [[ -z $sbt ]] || printf '%s  %s\n' "$sbt" "${bt##*/}" >>"$WORK/base.sums"
     ss=$(put "$WORK/base.sums" "$BD/SHA256SUMS") || exit 1
     echo "base $H complete $(date -u '+%F %T UTC'); SHA256SUMS sha256 $ss" >"$WORK/base.done"
@@ -192,6 +198,7 @@ else
       echo "$NET/base-$H/SHA256SUMS $(stat -c %s "$WORK/base.sums") $ss $(today) $what"
       echo "$NET/base-$H/${base##*/} ${b0%% *} $sb $(today) $what"
       echo "$NET/base-$H/${top##*/} $(stat -c %s "$top") $st $(today) $what"
+      echo "$NET/base-$H/node-gas.txt $(stat -c %s "$WORK/node-gas.txt") $sg $(today) $what"
       [[ -z $sbt ]] || echo "$NET/base-$H/${bt##*/} $(stat -c %s "$bt") $sbt $(today) $what"
     } >>"$WORK/MANIFEST.txt"
     log "BASE $H complete"
