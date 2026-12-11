@@ -72,4 +72,4 @@ Not verified: a snapshot base. Opening reads the root from `top-*.bin` and does 
 
 ## License
 
-`LICENSE.md` (Ecosystem License 1.1, copied from ava-labs/firewood).
+`LICENSE.md`: Avalanche C-Chain mainnet and Fuji only; any other use needs written permission.
