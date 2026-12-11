@@ -39,7 +39,7 @@ SEC=$B/$NET/history/sections
 # rclone 1.60 fails on R2 (501 on HEAD ?versionId= after a PUT); 1.76 works.
 # --s3-no-check-bucket: an object-only token may not touch the bucket.
 RCLONE=${RCLONE:-$(command -v ~/bin/rclone || command -v rclone)}
-RC=("$RCLONE" -q --s3-no-check-bucket --s3-upload-cutoff 4G --s3-chunk-size 64M --multi-thread-streams 8)
+RC=("$RCLONE" -q --s3-no-check-bucket --s3-upload-cutoff 4G --s3-chunk-size 64M)
 
 # sha256 of a local file, read with O_DIRECT so the node's page cache stays
 lsha() { dd if="$1" iflag=direct bs=16M status=none | sha256sum | cut -c1-64; }
@@ -148,12 +148,14 @@ else
     st=$(put "$top" "$BD/${top##*/}") || exit 1
     sbt=
     if [[ -e $bt ]]; then sbt=$(put "$bt" "$BD/${bt##*/}") || exit 1; fi
-    # the base: one O_DIRECT read feeds the upload and the local sha256
+    # the base: one O_DIRECT read feeds the upload and the local sha256. rcat buffers chunk x
+    # concurrency in RAM: 16M x 32 = 512 MB, under the unit's MemoryMax (64M x 16 hit it and
+    # crawled); R2 is slow per stream, so many streams. 16M parts allow 160 GB.
     t0=$SECONDS
     rm -f "$WORK/base.sha"
     set -m
     (dd if="$base" iflag=direct bs=16M status=none | tee >(sha256sum | cut -c1-64 >"$WORK/base.sha") |
-      "${RC[@]}" rcat --s3-upload-concurrency 16 "$BD/${base##*/}") &
+      "${RC[@]}" rcat --s3-chunk-size 16M --s3-upload-concurrency 32 "$BD/${base##*/}") &
     job=$!
     set +m
     why=
