@@ -47,7 +47,8 @@ Bootstrap:
 U=https://pub-afa167e956d842b1906fe3338b43f643.r2.dev
 H=$(curl -s $U/MANIFEST.txt | grep -oP '^mainnet/base-\K[0-9]+(?=/DONE )' | sort -n | tail -1)
 mkdir DB && cd DB
-for f in $(curl -s $U/mainnet/base-$H/SHA256SUMS | awk '{print $2}'); do curl -fC - -o $f $U/mainnet/base-$H/$f; done
+# r2.dev drops long transfers (seen: after 24 GB): resume until complete
+for f in $(curl -s $U/mainnet/base-$H/SHA256SUMS | awk '{print $2}'); do until curl -fsSC - -o $f $U/mainnet/base-$H/$f; do sleep 5; done; done
 curl -s $U/mainnet/base-$H/SHA256SUMS | sha256sum -c -
 cd .. && target/release/defi-node node --native --net mainnet --allow-mainnet --snap NONE --db DB
 ```
