@@ -137,6 +137,39 @@ impl TxOut {
         Ok(Sent { hash: txout::tx_hash(last), tip, writes })
     }
 
+    /// [`Self::send_txs`] to every validator we have an up connection to: the slot-0
+    /// proposers of tip+1..tip+k first (same order as send_txs), then the other validators.
+    /// The validator list is the last `/metrics` swap (about a second old). Writes are
+    /// serial on this thread and never wait on a full socket (see `avanet::Net::app_gossip`).
+    pub fn send_txs_all(&self, raws: &[&[u8]], k: usize) -> Result<Sent> {
+        let mut entries = Vec::with_capacity(raws.len());
+        for r in raws {
+            entries.push(txout::gossip_entry(r).ok_or_else(|| anyhow!("bytes do not decode as an Ethereum transaction"))?);
+        }
+        let last = raws.last().ok_or_else(|| anyhow!("no tx"))?;
+        let (tip, hs) = self.shared.heights.lock().unwrap().clone();
+        let m = self.shared.metrics.lock().unwrap().clone();
+        let mut targets: Vec<NodeId> = Vec::with_capacity(m.validators_up.len() + k);
+        for n in hs.into_iter().take(k) {
+            if !targets.contains(&n) {
+                targets.push(n);
+            }
+        }
+        // validators_up has no repeats: only the few proposers above need skipping
+        let lead = targets.len();
+        for n in &m.validators_up {
+            if !targets[..lead].contains(n) {
+                targets.push(*n);
+            }
+        }
+        if m.validators_up.is_empty() {
+            return Err(anyhow!("no validator peer up"));
+        }
+        let net = self.shared.net.lock().unwrap().clone().ok_or_else(|| anyhow!("network not started"))?;
+        let writes = net.app_gossip(&targets, self.chain, &txout::app_bytes(&entries));
+        Ok(Sent { hash: txout::tx_hash(last), tip, writes })
+    }
+
     /// The smoothed round trip to a peer (ns), from the connection.
     pub fn rtt(&self, peer: &NodeId) -> Option<u64> {
         self.shared.net.lock().unwrap().clone()?.rtt(peer)

@@ -1043,6 +1043,7 @@ impl Follower {
                 if self.env.up.contains(&NodeId(n.0)) {
                     m.connected_weight += w;
                     m.peers_up_validators += 1;
+                    m.validators_up.push(NodeId(n.0));
                 }
             }
         }
