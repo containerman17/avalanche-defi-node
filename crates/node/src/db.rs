@@ -123,6 +123,10 @@ mod tests {
 /// daily trigger (period 86400 s, `Store::daily_due`): a fold when the applied block is less
 /// than a day old by the wall clock and at least a day younger than the base's block, by
 /// block times. A DIR/FOLD file asks for one fold.
+/// Every flag fold_flags takes, for an embedder that refuses unknown flags. All take a
+/// value except --fold-daily. The two --fold-hot ones are accepted and ignored (old units).
+pub const FOLD_FLAGS: &[&str] = &["--fold-mem-mb", "--fold-log-mb", "--fold-every", "--access-log-min", "--fold-daily", "--fold-hot-min", "--fold-hot-mb"];
+
 pub fn fold_flags(s: &mut Store, a: &[String]) -> Result<u64> {
     let flag = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1));
     let mb: u64 = flag("--fold-mem-mb").map(|x| x.parse()).transpose().context("--fold-mem-mb")?.unwrap_or(256);
