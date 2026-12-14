@@ -61,7 +61,7 @@ The node fetches the blocks after H over P2P and executes them. Measured (2026-1
 - Feed: `follower::start_with(Opts, allow_mainnet)` returns `(FollowerFeed, TxOut, Arc<Shared>)`. Any `node::layers::Feed` works (e.g. `BuddyFeed`).
 - State reads at a head: `node::base::{Reads, StoreBase}` over `store::Store` (account, slot, code); hold the store read lock.
 - Proposer schedule and peers: `Shared::{targets, heights}` (slot-0 proposers of the next heights), `Shared::net` (`follower::wire::Wire`: `app_gossip`, `rtt`, `is_up`, `stats`), `Shared::metrics`.
-- Tx out: `TxOut::send_tx` (to the next proposers now), `send_txs` (one gossip, k heights), `send_tx_lead` (pusher: arrive `lead_ns` before the predicted build).
+- Tx out: `TxOut::send_tx` (to the next proposers now), `send_txs` (one gossip, k heights), `send_txs_all` (also every up validator), `send_txs_rule` (send_txs, or send_txs_all under `FAULT_SHARE` = 95% connected stake), `send_tx_lead` (pusher: arrive `lead_ns` before the predicted build).
 - Scheduler: `Opts::sched` takes any `follower::sched::Scheduler`; default `scheduler::Scheduler`.
 - Mempool: none here. Feed your own source; send with `TxOut`.
 - Example: `examples` are not in the repo; minimal user is 30 lines: open db (`node::db::open_db`), `follower::start_with`, `run_layers` with a hook that prints `b.header.number` and `t.slots.len()`.

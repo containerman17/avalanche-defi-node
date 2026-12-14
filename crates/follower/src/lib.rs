@@ -84,6 +84,11 @@ impl node::layers::Feed for FollowerFeed {
     }
 }
 
+/// Default `fault_share` of [`TxOut::send_txs_rule`]. Mainnet sits at about 98.0% connected stake
+/// (2026-12: about 20 of 605 validators never accept a connection), so 98% would put a healthy
+/// node in emergency most of the time.
+pub const FAULT_SHARE: f64 = 0.95;
+
 /// Sends txs through the follower's connections (rule R).
 #[derive(Clone)]
 pub struct TxOut {
@@ -168,6 +173,15 @@ impl TxOut {
         let net = self.shared.net.lock().unwrap().clone().ok_or_else(|| anyhow!("network not started"))?;
         let writes = net.app_gossip(&targets, self.chain, &txout::app_bytes(&entries));
         Ok(Sent { hash: txout::tx_hash(last), tip, writes })
+    }
+
+    /// The send rule: [`Self::send_txs`] to the next proposers; while the connected stake share
+    /// is under `fault_share` (an emergency: the node lost peers), [`Self::send_txs_all`].
+    /// Returns whether it went to all. No RPC fallback: a stock node's RPC sees the same peers.
+    pub fn send_txs_rule(&self, raws: &[&[u8]], k: usize, fault_share: f64) -> Result<(Sent, bool)> {
+        let all = self.connected().0 < fault_share;
+        let s = if all { self.send_txs_all(raws, k)? } else { self.send_txs(raws, k)? };
+        Ok((s, all))
     }
 
     /// The smoothed round trip to a peer (ns), from the connection.
