@@ -1288,9 +1288,7 @@ impl<D: StateDb> Executor<D> {
         self.evm.ctx.set_tx(tx_env);
         self.evm.inspector.reset();
         self.evm.precompiles.errors.clear();
-        // No trace to render and no deployer allow list: the inspector has nothing to do,
-        // so the plain loop runs (no step hooks per opcode, no call frames recorded).
-        let plain = matches!(self.trace, Trace::Noop | Trace::Off) && !self.evm.inspector.deployer_allow_list && !self.defer_call_trace;
+        let plain = self.plain_execution();
         let res: ExecutionResult = match if plain { handler.run(&mut self.evm) } else { handler.inspect_run(&mut self.evm) } {
             Ok(r) => r,
             Err(EVMError::Transaction(InvalidTransaction::NonceTooLow { tx, state })) => return Err(TxFail::NonceTooLow(format!("nonce too low: address {sender}, tx: {tx} state: {state}"))),
@@ -1455,6 +1453,12 @@ impl<D: StateDb> Executor<D> {
         Ok(enabled)
     }
 
+    // The inspector also enforces create permissions. Check after set_block_env
+    // since the deployer allow list can change between blocks.
+    fn plain_execution(&self) -> bool {
+        matches!(self.trace, Trace::Noop | Trace::Off) && !self.evm.inspector.deployer_allow_list && !self.defer_call_trace
+    }
+
     /// eth_call: one message against the current state in the block context
     /// of `head` (subnet-evm DoCall: no base fee, balance or nonce checks,
     /// EIP-3607 off), nothing committed. Invalid messages are Err.
@@ -1487,7 +1491,8 @@ impl<D: StateDb> Executor<D> {
         self.evm.ctx.set_tx(tx_env);
         self.evm.inspector.reset();
         self.evm.precompiles.errors.clear();
-        let res = SevmHandler::<SevmEvm<D>, Err, EthFrame<EthInterpreter>>::default().inspect_run(&mut self.evm);
+        let mut handler = SevmHandler::<SevmEvm<D>, Err, EthFrame<EthInterpreter>>::default();
+        let res = if self.plain_execution() { handler.run(&mut self.evm) } else { handler.inspect_run(&mut self.evm) };
         let state = self.evm.ctx.journal_mut().finalize();
         self.evm.ctx.journal_mut().clear();
         self.call_writes.clear();

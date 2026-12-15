@@ -793,6 +793,12 @@ fn refused_create_and_module_error_frames() {
     ex.set_trace(Trace::Call(CallConfig::default()));
     let out = ex.call(&head, &create).unwrap();
     assert_eq!(out.gas_used, 100_000, "all gas consumed");
+    for mode in [Trace::Off, Trace::Noop] {
+        ex.set_trace(mode);
+        let denied = ex.call(&head, &create).unwrap();
+        assert_eq!((denied.gas_used, denied.halt, denied.revert, denied.output),
+                   (out.gas_used, out.halt.clone(), out.revert, out.output.clone()));
+    }
     assert_eq!(out.trace_json, r#"{"from":"0x0000000000000000000000000000000000000000","gas":"0x0","gasUsed":"0x186a0","input":"0x","type":"STOP"}"#);
     ex.set_trace(Trace::Struct(GethDefaultTracingOptions::default()));
     assert_eq!(ex.call(&head, &create).unwrap().trace_json, r#"{"failed":false,"gas":100000,"returnValue":"0x","structLogs":[]}"#);
@@ -871,6 +877,49 @@ fn granite_flip_warms_p256_and_get_blockchain_id_answers_the_chain() {
     assert_eq!(out.output.as_ref(), chain.as_slice());
     let zero = Executor::new(Config::from_genesis(genesis.as_bytes(), b"{}", 1).unwrap()).unwrap().call(&head(granite), &msg(WARP, sel("getBlockchainID()"))).unwrap();
     assert_eq!(zero.output.as_ref(), B256::ZERO.as_slice(), "without with_chain the answer is zeros: what the plugin used to run with");
+}
+
+#[test]
+fn untraced_calls_match_traced_results_and_writes() {
+    use crate::exec::{CallMsg, Executor, Trace};
+    use alloy_rpc_types_trace::geth::CallConfig;
+    // Each contract writes 42 to slot zero. Return, revert and halt have different journal effects.
+    let mut alloc = serde_json::json!({ NOBODY.to_string(): {"balance":"0x1000000000000000000"} });
+    let cases = [(Address::repeat_byte(0x11), "f3"), (Address::repeat_byte(0x22), "fd"), (Address::repeat_byte(0x33), "fe")];
+    for (a, op) in cases {
+        alloc[a.to_string()] = serde_json::json!({"code":format!("0x602a60005560005460005260206000{op}")});
+    }
+    let genesis = serde_json::json!({"config":{"chainId":1,"feeConfig":{"gasLimit":8000000,
+        "minBaseFee":25000000000u64,"targetGas":15000000,"baseFeeChangeDenominator":36,
+        "minBlockGasCost":0,"maxBlockGasCost":1000000,"targetBlockRate":2,"blockGasCostStep":200000}},
+        "alloc":alloc,"timestamp":"0x0"});
+    let cfg = Config::from_genesis(genesis.to_string().as_bytes(), b"{}", 1).unwrap();
+    let mut ex = Executor::new(cfg).unwrap();
+    ex.keep_call_writes = true;
+    let head = build_header(8_000_000);
+    for (to, op) in cases {
+        let msg = CallMsg { from: NOBODY, to: Some(to), gas: 100_000, gas_price: 0, value: U256::ZERO, data: Bytes::new() };
+        ex.set_trace(Trace::Call(CallConfig::default()));
+        let expected = ex.call(&head, &msg).unwrap();
+        assert_eq!(expected.revert, op == "fd");
+        assert_eq!(expected.halt.is_some(), op == "fe");
+        let writes = ex.call_writes.clone();
+        if op == "f3" {
+            assert_eq!(writes, vec![(to, U256::ZERO, U256::from(42))]);
+        } else {
+            assert!(writes.is_empty());
+        }
+        for (mode, text) in [(Trace::Off, ""), (Trace::Noop, "{}")] {
+            ex.set_trace(mode);
+            let got = ex.call(&head, &msg).unwrap();
+            assert_eq!(got.trace_json, text);
+            assert_eq!(got.output, expected.output);
+            assert_eq!(got.gas_used, expected.gas_used);
+            assert_eq!(got.revert, expected.revert);
+            assert_eq!(got.halt, expected.halt);
+            assert_eq!(ex.call_writes, writes);
+        }
+    }
 }
 
 /// A hand-built transfer for the build tests: the sender is given (no
