@@ -42,7 +42,29 @@ pub fn execute_recorded<B: Base>(net: Net, blk: &CBlock, base_fee: u64, parent_t
     run(net, blk, base_fee, parent_time, base, false, true)
 }
 
+pub struct Recorded {
+    /// Same cuts as execute_recorded, including the first and last sets.
+    pub sets: Vec<crate::state::Change>,
+    /// (Success, individual gas used) in block order.
+    pub txs: Vec<(bool, u64)>,
+}
+
+pub fn execute_changes<B: Base>(net: Net, blk: &CBlock, base_fee: u64, parent_time: u64, base: B) -> Result<Recorded> {
+    let (mut ex, eb) = prepare(net, blk, base_fee, base, false, true)?;
+    let txs = ex.execute_statuses(&eb, parent_time).with_context(|| format!("execute block {}", blk.header.number))?;
+    let (db, ..) = finish(net, blk, ex)?;
+    Ok(Recorded { sets: db.sets, txs })
+}
+
 fn run<B: Base>(net: Net, blk: &CBlock, base_fee: u64, parent_time: u64, base: B, keep_reads: bool, record: bool) -> Result<Outcome<B>> {
+    let (mut ex, eb) = prepare(net, blk, base_fee, base, keep_reads, record)?;
+    let result = ex.execute_block(&eb, parent_time).with_context(|| format!("execute block {}", blk.header.number))?;
+    let predicates_trusted = ex.predicates_trusted;
+    let (db, op_gas, atomic_txs, op_accounts) = finish(net, blk, ex)?;
+    Ok(Outcome { gas_consumed: result.gas_used + op_gas, result, op_gas, atomic_txs, op_accounts, db, predicates_trusted })
+}
+
+fn prepare<B: Base>(net: Net, blk: &CBlock, base_fee: u64, base: B, keep_reads: bool, record: bool) -> Result<(Executor<Db<B>>, block::Block)> {
     let h = &blk.header;
     if blk.version != 0 {
         bail!("block {}: version {} (must be 0)", h.number, blk.version);
@@ -75,8 +97,11 @@ fn run<B: Base>(net: Net, blk: &CBlock, base_fee: u64, parent_time: u64, base: B
         container: Default::default(),
         pvm: None,
     };
-    let result = ex.execute_block(&eb, parent_time).with_context(|| format!("execute block {}", h.number))?;
-    let predicates_trusted = ex.predicates_trusted;
+    Ok((ex, eb))
+}
+
+fn finish<B: Base>(net: Net, blk: &CBlock, ex: Executor<Db<B>>) -> Result<(Db<B>, u64, usize, Vec<Address>)> {
+    let h = &blk.header;
     let mut db = into_db(ex);
     let atx = atomic::decode(&blk.ext_data).with_context(|| format!("block {} atomic txs", h.number))?;
     let ops = atomic::ops(&atx, atomic::avax_asset(net))?;
@@ -89,7 +114,7 @@ fn run<B: Base>(net: Net, blk: &CBlock, base_fee: u64, parent_time: u64, base: B
         op_accounts.extend(op.mint.keys().copied());
     }
     db.cut();
-    Ok(Outcome { gas_consumed: result.gas_used + op_gas, result, op_gas, atomic_txs: atx.len(), op_accounts, db, predicates_trusted })
+    Ok((db, op_gas, atx.len(), op_accounts))
 }
 
 /// The txs of `blk` on `base` for their reads only (the node's prefetch: `base` answers
@@ -150,4 +175,99 @@ impl<B: Base> Caller<B> {
 
 fn into_db<B: Base>(ex: Executor<Db<B>>) -> Db<B> {
     ex.into_db()
+}
+
+#[cfg(test)]
+mod recorded_tests {
+    use super::*;
+    use crate::header::CHeader;
+    use crate::state::{Acct, Change, MapBase, Prestate};
+    use alloy_primitives::{hex, U256};
+
+    const NET: Net = Net::Mainnet;
+    const SENDER: Address = Address::new([0x11; 20]);
+    const WRITE: Address = Address::new([0x22; 20]);
+    const REVERT: Address = Address::new([0x33; 20]);
+
+    fn base() -> MapBase<'static> {
+        let mut p = Prestate::default();
+        p.accounts.insert(Address::ZERO, Acct::default());
+        p.accounts.insert(SENDER, Acct { balance: U256::from(1_000_000), ..Default::default() });
+        // Both write slot zero. The first emits a log, the second rolls the write back.
+        p.accounts.insert(WRITE, Acct { code: hex!("602a60005560006000a000").to_vec().into(), ..Default::default() });
+        p.accounts.insert(REVERT, Acct { code: hex!("602b60005560006000fd").to_vec().into(), ..Default::default() });
+        for a in [WRITE, REVERT] {
+            p.storage.insert((a, U256::ZERO), U256::from(7));
+        }
+        MapBase::new(p, None)
+    }
+
+    fn block() -> CBlock {
+        let header = CHeader { number: 7, time: NET.helicon() + 1, gas_limit: 1_000_000, ..Default::default() };
+        // Legacy envelopes at consecutive nonces, with distinct ACP-194 minimum charges.
+        let txs = [
+            hex!("e08002830186a094222222222222222222222222222222222222222280801b0101"),
+            hex!("e001028301d4c094333333333333333333333333333333333333333380801b0101"),
+        ]
+        .map(|raw| {
+            let mut tx = block::eth::decode_tx(raw.to_vec().into()).unwrap();
+            tx.sender = Some(SENDER);
+            tx
+        });
+        CBlock { header, hash: Default::default(), txs: txs.into(), version: 0, ext_data: Default::default() }
+    }
+
+    #[test]
+    fn changes_match_each_cut() {
+        let mut b = block();
+        for n in [2, 0] {
+            b.txs.truncate(n);
+            let full = execute_recorded(NET, &b, 1, NET.helicon(), base()).unwrap();
+            if n == 2 {
+                assert_eq!(full.result.gas_used, 110_000);
+                assert_eq!(full.result.txs[0].cumulative_gas_used, 50_000);
+                assert_eq!(full.result.txs[1].cumulative_gas_used, 110_000);
+                assert_eq!(full.result.receipts_root, alloy_primitives::b256!("5c38126976e07d47aed58620a3eaf4539d13b80980f8ab110b33e72e1cde2098"));
+                assert_eq!(alloy_primitives::keccak256(full.result.bloom.as_slice()), alloy_primitives::b256!("b4aa21ad0ad354d4bf266834b59330aac756bd36cbd41079566d4754a786f90b"));
+            } else {
+                assert_eq!(full.result.gas_used, 0);
+                assert_eq!(full.result.receipts_root, alloy_trie::EMPTY_ROOT_HASH);
+                assert_eq!(full.result.bloom, alloy_primitives::Bloom::default());
+            }
+            let compact = execute_changes(NET, &b, 1, NET.helicon(), base()).unwrap();
+            assert_eq!(compact.sets, full.db.sets);
+            assert_eq!(compact.txs, full.result.txs.iter().map(|t| (t.status, t.gas_used)).collect::<Vec<_>>());
+            assert_eq!(compact.sets.len(), n + 2);
+            assert_eq!(compact.sets[0], Change::default());
+            assert_eq!(compact.sets[n + 1], Change::default());
+            if n == 2 {
+                assert_eq!(compact.txs, [(true, 50_000), (false, 60_000)]);
+                assert_eq!(compact.sets[1].slots, [(WRITE, U256::ZERO, U256::from(42))]);
+                assert_eq!(compact.sets[1].pre, [U256::from(7)]);
+                assert!(compact.sets[2].slots.is_empty());
+                assert!(compact.sets[2].accts.iter().any(|(a, _)| *a == SENDER));
+            }
+        }
+    }
+
+    #[test]
+    fn changes_preserve_errors() {
+        let check = |b: &CBlock| {
+            let full = execute_recorded(NET, b, 1, NET.helicon(), base()).err().unwrap();
+            let compact = execute_changes(NET, b, 1, NET.helicon(), base()).err().unwrap();
+            assert_eq!(format!("{compact:#}"), format!("{full:#}"));
+        };
+        let mut b = block();
+        b.ext_data = vec![0].into();
+        check(&b);
+        let mut b = block();
+        b.txs[1].nonce = 0;
+        check(&b);
+        let mut b = block();
+        b.txs[0].sender = None;
+        check(&b);
+        let mut b = block();
+        b.version = 1;
+        check(&b);
+    }
 }

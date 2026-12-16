@@ -262,6 +262,11 @@ struct TxOut {
     code: Vec<(B256, Bytes)>,
 }
 
+enum BlockOutput<'a> {
+    Full(&'a mut BlockResult),
+    Statuses(&'a mut Vec<(bool, u64)>),
+}
+
 enum TxFail {
     NonceTooLow(String),
     Other(anyhow::Error),
@@ -1116,53 +1121,81 @@ impl<D: StateDb> Executor<D> {
     /// Execute one block on top of the current state. `parent_time` is the parent
     /// header's timestamp (what makes a precompile activate once).
     pub fn execute_block(&mut self, b: &block::Block, parent_time: u64) -> Result<BlockResult> {
+        let mut out = BlockResult::default();
+        self.execute_block_into(b, parent_time, BlockOutput::Full(&mut out))?;
+        Ok(out)
+    }
+
+    /// Strict block execution for consumers of state changes and per-tx (success, gas used).
+    pub fn execute_statuses(&mut self, b: &block::Block, parent_time: u64) -> Result<Vec<(bool, u64)>> {
+        if self.lenient || self.keep_reads || self.defer_call_trace || !matches!(self.trace, Trace::Noop | Trace::Off) {
+            return Err(anyhow!("statuses require strict execution without traces or read capture"));
+        }
+        let mut txs = Vec::with_capacity(b.txs.len());
+        self.execute_block_into(b, parent_time, BlockOutput::Statuses(&mut txs))?;
+        Ok(txs)
+    }
+
+    fn execute_block_into(&mut self, b: &block::Block, parent_time: u64, mut output: BlockOutput<'_>) -> Result<()> {
         let h = &b.header;
         let time = h.time;
-        let mut out = BlockResult::default();
 
         // ApplyUpgrades: precompile activations in module order, then the state upgrades.
         let acts: Vec<_> = self.cfg.activating(Some(parent_time), time).into_iter().cloned().collect();
         for c in &acts {
             let (rows, code) = self.activate(c, h.number)?;
-            out.tail.extend(rows);
-            out.code.extend(code);
+            if let BlockOutput::Full(out) = &mut output {
+                out.tail.extend(rows);
+                out.code.extend(code);
+            }
         }
         let ups: Vec<_> = self.cfg.activating_state_upgrades(Some(parent_time), time).into_iter().cloned().collect();
         for u in &ups {
             let (rows, code) = self.apply_state_upgrade(u);
-            out.tail.extend(rows);
-            out.code.extend(code);
+            if let BlockOutput::Full(out) = &mut output {
+                out.tail.extend(rows);
+                out.code.extend(code);
+            }
         }
         self.db_mut().tx_boundary();
         let this_pchain = b.pvm.as_ref().map(|p| p.pchain_height);
         if b.txs.is_empty() {
-            out.receipts_root = alloy_trie::EMPTY_ROOT_HASH;
+            if let BlockOutput::Full(out) = output {
+                out.receipts_root = alloy_trie::EMPTY_ROOT_HASH;
+            }
             self.prev_pchain_height = this_pchain;
-            return Ok(out);
+            return Ok(());
         }
 
         let bc = self.block_ctx(h, b.pvm.as_ref().map(|p| p.pchain_height), b.pvm.as_ref().and_then(|p| p.epoch_pchain_height))?;
         let mut cumulative = 0u64;
-        let mut bloom = Bloom::default();
         for (i, t) in b.txs.iter().enumerate() {
-            let o = match self.apply_tx(h, i, t, &bc, cumulative, Mode::Verify) {
-                Ok(o) => o,
+            let applied = match &mut output {
+                BlockOutput::Full(out) => self.apply_tx(h, i, t, &bc, cumulative, Mode::Verify).map(|o| {
+                    cumulative = o.result.cumulative_gas_used;
+                    out.bloom |= o.result.receipt.logs_bloom();
+                    out.code.extend(o.code);
+                    out.txs.push(o.result);
+                }),
+                BlockOutput::Statuses(txs) => self.apply_status(h, t, &bc, cumulative).map(|(ok, gas)| {
+                    cumulative += gas;
+                    txs.push((ok, gas));
+                }),
+            };
+            match applied {
+                Ok(()) => self.db_mut().tx_boundary(),
                 Err(_) if self.lenient => continue,
                 Err(e) => return Err(e.into_anyhow(h.number, i, t.hash)),
-            };
-            self.db_mut().tx_boundary();
-            cumulative = o.result.cumulative_gas_used;
-            bloom |= o.result.receipt.logs_bloom();
-            out.code.extend(o.code);
-            out.txs.push(o.result);
+            }
         }
-        out.gas_used = cumulative;
-        out.bloom = bloom;
-        if !self.defer_receipts_root {
-            out.receipts_root = receipts_root(&out.txs);
+        if let BlockOutput::Full(out) = output {
+            out.gas_used = cumulative;
+            if !self.defer_receipts_root {
+                out.receipts_root = receipts_root(&out.txs);
+            }
         }
         self.prev_pchain_height = this_pchain;
-        Ok(out)
+        Ok(())
     }
 
     /// The per-block context the txs share (set_block_env plus the predicate
@@ -1199,10 +1232,15 @@ impl<D: StateDb> Executor<D> {
         });
     }
 
-    /// One tx on the current state in the block context of `h` (core.ApplyTransaction):
-    /// preCheck, the predicate check, the EVM, the receipt, the rows, the commit.
-    /// An Err leaves the state as it was (revm discards the journal).
-    fn apply_tx(&mut self, h: &block::Header, i: usize, t: &block::Tx, bc: &BlockCtx, cumulative: u64, mode: Mode<'_>) -> std::result::Result<TxOut, TxFail> {
+    /// Both outputs share all checks through EVM execution. Reverts still commit fees and the sender nonce.
+    fn run_tx(
+        &mut self,
+        h: &block::Header,
+        t: &block::Tx,
+        bc: &BlockCtx,
+        cumulative: u64,
+        mode: Mode<'_>,
+    ) -> std::result::Result<(ExecutionResult, EvmState, std::time::Instant), TxFail> {
         let sender = t.sender.ok_or_else(|| TxFail::Other(anyhow!("sender not recovered")))?;
         let tx_env = TxEnv {
             tx_type: t.tx_type,
@@ -1298,6 +1336,26 @@ impl<D: StateDb> Executor<D> {
         self.t_evm += t1 - t0;
         let state = self.evm.ctx.journal_mut().finalize();
 
+        Ok((res, state, t1))
+    }
+
+    fn receipt_type(t: &block::Tx) -> std::result::Result<TxType, TxFail> {
+        TxType::try_from(t.tx_type).map_err(|e| TxFail::Other(anyhow!("tx type {}: {e}", t.tx_type)))
+    }
+
+    fn apply_status(&mut self, h: &block::Header, t: &block::Tx, bc: &BlockCtx, cumulative: u64) -> std::result::Result<(bool, u64), TxFail> {
+        let (res, state, t1) = self.run_tx(h, t, bc, cumulative, Mode::Verify)?;
+        Self::receipt_type(t)?;
+        self.commit(state);
+        self.t_commit += t1.elapsed();
+        Ok((res.is_success(), res.tx_gas_used()))
+    }
+
+    /// One tx on the current state in the block context of `h` (core.ApplyTransaction):
+    /// preCheck, the predicate check, the EVM, the receipt, the rows, the commit.
+    /// An Err leaves the state as it was (revm discards the journal).
+    fn apply_tx(&mut self, h: &block::Header, i: usize, t: &block::Tx, bc: &BlockCtx, cumulative: u64, mode: Mode<'_>) -> std::result::Result<TxOut, TxFail> {
+        let (res, state, t1) = self.run_tx(h, t, bc, cumulative, mode)?;
         let gas_used = res.tx_gas_used();
         let cumulative = cumulative + gas_used;
         let status = res.is_success();
@@ -1308,7 +1366,7 @@ impl<D: StateDb> Executor<D> {
         };
         let logs = res.into_logs();
         let receipt = Receipt { status: Eip658Value::Eip658(status), cumulative_gas_used: cumulative, logs }.with_bloom();
-        let tx_type = TxType::try_from(t.tx_type).map_err(|e| TxFail::Other(anyhow!("tx type {}: {e}", t.tx_type)))?;
+        let tx_type = Self::receipt_type(t)?;
         let receipt = ReceiptEnvelope::from_typed(tx_type, receipt);
         let t2 = std::time::Instant::now();
         self.t_trace += t2 - t1;
