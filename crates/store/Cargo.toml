@@ -5,6 +5,9 @@ edition = "2021"
 license-file = "../../LICENSE.md"
 repository = "https://github.com/containerman17/avalanche-defi-node"
 
+[features]
+dense-snapshots = ["firewood-storage/dense-snapshots"]
+
 [dependencies]
 firewood = { git = "https://github.com/slippage-samurai/firewood", rev = "10cca6e167fba63a7a3260d8b9647d9f01a655bf" }
 firewood-storage = { git = "https://github.com/slippage-samurai/firewood", rev = "10cca6e167fba63a7a3260d8b9647d9f01a655bf" }

@@ -206,3 +206,67 @@ fn refused_root_and_bytecode_recovery() -> Result<()> {
     assert!(matches!(Store::open(cfg), Err(Error::Corrupt(msg)) if msg.contains("shorter")));
     Ok(())
 }
+
+#[cfg(feature = "dense-snapshots")]
+#[test]
+fn import_skipped_base_and_follow() -> Result<()> {
+    use crate::base::{AcctRec, Base, Writer};
+    use crate::sim::{Gen, GenCfg};
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("base.bin");
+    let mut gen = Gen::new(214, GenCfg { delete_pct: 8, resurrect_pct: 90, ..Default::default() });
+    let mut m = gen.initial(200, 6, 1, 2000);
+    let mut writer = Writer::create(&path, m.accts.len() as u64)?;
+    for (&hash, &(acct, ref slots)) in &m.accts {
+        writer.add_account(&AcctRec { hash, acct, storage_root: Model::storage_root(slots) })?;
+        for (slot, value) in slots {
+            writer.add_slot(&hash, slot, value)?;
+        }
+    }
+    for (h, c) in &m.codes {
+        writer.add_code(h, c)?;
+    }
+    writer.finish(true, 1, 64, keccak256(b"base"), m.state_root(true))?;
+    let base = Base::open(&path)?;
+    let dest = tmp.path().join("seed");
+    let w = gen.block(&m, 65);
+    m.apply(&w);
+    let bad = tmp.path().join("bad");
+    assert!(matches!(Store::convert_firewood(&base, &[([0; 32], w.clone())], &bad), Err(Error::RootMismatch { .. })));
+    assert!(!bad.join("checkpoint.json").exists());
+    Store::convert_firewood(&base, &[(m.state_root(true), w)], &dest)?;
+    assert!(Store::convert_firewood(&base, &[], &dest).is_err());
+    let mut cfg = Config::existing(&dest)?;
+    cfg.roots_kept = 4;
+    cfg.epoch = 2;
+    cfg.section_max = 6;
+    let mut s = Store::open(cfg.clone())?;
+    assert_eq!(s.height(), 65);
+    assert_eq!(s.root(), m.state_root(true));
+    for n in 66..=105 {
+        let w = gen.block(&m, n);
+        m.apply(&w);
+        let root = m.state_root(true);
+        let sp = s.spec(None, &w)?;
+        assert_eq!(sp.root, root, "spec {n}");
+        assert_eq!(s.apply_final(&w, &[], Some(root))?, root, "final {n}");
+        s.settle(n - 2)?;
+        if n % 10 == 0 {
+            s.close()?;
+            s = Store::open(cfg.clone())?;
+            assert_eq!(s.root(), root);
+        }
+    }
+    let at = s.at(None);
+    for (key, (acct, slots)) in &m.accts {
+        assert_eq!(at.account_hashed(key)?, Some(*acct));
+        assert_eq!(at.storage_root_hashed(key)?, Model::storage_root(slots));
+        for (sk, v) in slots {
+            assert_eq!(at.storage_hashed(key, sk)?, *v);
+        }
+    }
+    for (h, bytes) in &m.codes {
+        assert_eq!(&*at.code(h)?.unwrap(), bytes);
+    }
+    s.close()
+}

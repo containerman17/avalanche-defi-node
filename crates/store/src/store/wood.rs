@@ -2,6 +2,8 @@
 
 mod checkpoint;
 mod code;
+#[cfg(feature = "dense-snapshots")]
+mod import;
 
 use super::{Backend, Config, Store};
 use crate::archive;
