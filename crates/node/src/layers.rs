@@ -20,7 +20,7 @@
 //!   block hashes (BLOCKHASH); the block at the store height gives the final hash.
 
 use crate::base::{CodeCache, Hashes, StoreBase};
-use crate::run::{gas_log_path, read_gas_log, seed_from, thread_rusage, Check, Tip, STOP};
+use crate::run::{gas_log_path, open_gas_log, read_gas_log, seed_from, thread_rusage, Check, Tip, STOP};
 use crate::writes::{self, Touched};
 use alloy_primitives::B256;
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -371,7 +371,7 @@ fn run_layers_in<'a>(st: &'a RwLock<Store>, feed: &mut dyn Feed, cfg: &'a LCfg, 
     let hashes = Hashes { known: std::cell::RefCell::new(known), fallback: Box::new(|n| Err(anyhow!("no hash of block {n}: below the stream window"))) };
     let verified = crate::db::initial_verified(&st.read().unwrap(), &headers[&start].0, start.saturating_sub(1))?;
     let fin = Fin { height: start, hash: fin_hash, header: headers[&start].0.clone(), clock, verified };
-    let gas_log = std::fs::OpenOptions::new().create(true).append(true).open(&gas_path)?;
+    let gas_log = open_gas_log(&gas_path)?;
     let mut lp = Loop { st, cfg, snap, hook, hashes, codes: CodeCache::default(), gas_log, fold_file, fold_t: None, fin, layers: HashMap::new(), seq: 0, arrivals: BTreeMap::new(), finals: BTreeMap::new(), head: fin_hash, rep: LReport::default(), refused: None, unrooted: None, pf };
     lp.finals.insert(start, fin_hash);
     if let Some(f) = lp.hook.as_deref_mut() {
@@ -767,7 +767,7 @@ impl Loop<'_, '_> {
         }
         let t = Instant::now();
         // A process exit after WAL sync must leave enough gas history to restart.
-        writeln!(self.gas_log, "{n} {}", l.gas)?;
+        self.gas_log.write_all(format!("{n} {}\n", l.gas).as_bytes())?;
         store.set_block_time(n, l.b.block.header.time);
         let root = match store.apply_final(&l.w, &l.b.raw, l.spec.as_ref().map(|_| l.root)) {
             Err(e @ store::Error::RootMismatch { .. }) => bail!("wrong state root after block {n} {}: {e}", l.b.hash),

@@ -1,5 +1,7 @@
 //! The DeFi node (one process: state, EVM, follow, notify, prefetch, archive, HTTP).
 //!
+//!   A Firewood 9000 checkpoint in `--db DIR` opens directly. Fold and flat base prefetch
+//!   settings apply only to flat databases. Both backends use the same archive format.
 //!   `--buddy URL` (buddy protocol v1): the layered node loop (node::layers::run_layers:
 //!   every block executed at once as a layer, persisted on accepted); `--native`: the same layered loop on the native follower (no Go
 //!   buddy: P-Chain, Snowman, network in this process; follower state in
@@ -178,17 +180,6 @@ fn main() -> Result<()> {
         libc::signal(libc::SIGTERM, on_signal as *const () as usize);
         libc::signal(libc::SIGINT, on_signal as *const () as usize);
     }
-    let snap_path = Path::new(if store::Config::is_firewood_dir(&db)? {
-        "NONE"
-    } else {
-        need(&a, "--snap")?
-    }).to_path_buf();
-    let (mut store, snap) = node::db::open_db(&snap_path, &db, a.iter().any(|x| x == "--replay-check-every-block"))?;
-    // archive mode from --keep-days-history (default keep all, 0 = pruned); fold triggers: node::db::fold_flags (--fold-mem-mb, --fold-log-mb, --fold-every)
-    node::db::archive_on(&mut store, &a)?;
-    let fold_every = node::db::fold_flags(&mut store, &a)?;
-    let sh = Shared::new(store);
-    let landed: Landed = Arc::new(Mutex::new(HashMap::new()));
     let quiet = a.iter().any(|x| x == "--quiet");
     let native = a.iter().any(|x| x == "--native");
     let src = match (flag(&a, "--rpc"), flag(&a, "--buddy"), flag(&a, "--buddy-v0"), native) {
@@ -211,6 +202,30 @@ fn main() -> Result<()> {
     if prefetch != node::prefetch::Mode::Off && src.is_some() {
         bail!("--prefetch needs the layered loop (--buddy URL or --native)");
     }
+    let snap_path = Path::new(if store::Config::is_firewood_dir(&db)? {
+        if prefetch != node::prefetch::Mode::Off {
+            bail!("Firewood has no flat base pages for --prefetch");
+        }
+        if store::Config::existing(&db)?.network_id != net.config().network_id as u64 {
+            bail!("Firewood checkpoint network differs from {}", net.name());
+        }
+        "NONE"
+    } else {
+        need(&a, "--snap")?
+    }).to_path_buf();
+    let (mut store, snap) = match node::db::open_db(&snap_path, &db, a.iter().any(|x| x == "--replay-check-every-block")) {
+        Err(e) if matches!(e.downcast_ref::<store::Error>(), Some(store::Error::RootMismatch { .. })) => {
+            eprintln!("HALT: {e:#}");
+            std::fs::write(&halt, format!("{e:#}\n"))?;
+            std::process::exit(2);
+        }
+        result => result?,
+    };
+    // archive mode from --keep-days-history (default keep all, 0 = pruned); fold triggers: node::db::fold_flags (--fold-mem-mb, --fold-log-mb, --fold-every)
+    node::db::archive_on(&mut store, &a)?;
+    let fold_every = node::db::fold_flags(&mut store, &a)?;
+    let sh = Shared::new(store);
+    let landed: Landed = Arc::new(Mutex::new(HashMap::new()));
     let cfg = node::run::Cfg { net, to: None, follow: true, fold_every, header_roots: true, per_block: !quiet, poll_ms: 5 };
     let mut hook = |_: &Store, b: Option<(&sae::header::CBlock, &std::sync::Arc<node::writes::Touched>)>, t: &Tip| -> Result<()> {
         sh.publish(t);
@@ -255,28 +270,37 @@ fn main() -> Result<()> {
             }
         }
     };
-    match r {
-        Ok(r) => println!("{r}"),
+    let status = match r {
+        Ok(report) => {
+            println!("{report}");
+            0
+        }
         Err(e) => {
             eprintln!("HARD STOP at store height {}: {e:#}", sh.store.read().unwrap().height());
             if format!("{e:#}").contains("wrong state root") {
                 std::fs::write(&halt, format!("{e:#}\n"))?;
-                std::process::exit(2);
+                2
+            } else {
+                1
             }
-            std::process::exit(1);
         }
-    }
-    // stopped by a signal: close the store (log sync)
+    };
+    // Join the last reader before closing the WAL and the Firewood persistence worker.
     node::run::STOP.store(true, std::sync::atomic::Ordering::Relaxed);
-    if let Some(handle) = sampler { let _ = handle.join(); }
-    match Arc::try_unwrap(sh) {
-        Ok(sh) => sh.store.into_inner().unwrap().close()?,
-        Err(sh) => {
-            // the search still holds the state: sync under the write lock is not possible
-            // without ownership; the log is fsynced at every settle, the restart replays it
-            eprintln!("STOP: search thread still running, store not closed (height {})", sh.store.read().unwrap().height());
-        }
+    if let Some(handle) = sampler {
+        let _ = handle.join();
     }
+    let close = match Arc::try_unwrap(sh) {
+        Ok(sh) => sh.store.into_inner().unwrap().close().map_err(anyhow::Error::from),
+        Err(sh) => Err(anyhow::anyhow!("store still in use at shutdown (height {})", sh.store.read().unwrap().height())),
+    };
+    if status != 0 {
+        if let Err(e) = close {
+            eprintln!("STORE CLOSE: {e:#}");
+        }
+        std::process::exit(status);
+    }
+    close?;
     Ok(())
 }
 

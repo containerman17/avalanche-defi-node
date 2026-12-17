@@ -41,14 +41,11 @@ impl Seed {
             let root = hex32("adccede02db97b27e9455aa9425569c0193e4e479e8aae8784552654d5fb8c1e");
             if hash != hex32("b4715534329829722531d186ccdb9d433e03a2d2e8bd62dfde14950b0437ef25")
                 || json.get("root").is_some_and(|v| self::hash(v).ok() != Some(root))
+                || json.get("code_bytes").is_some_and(|v| v.as_u64() != Some(3_198_990_297))
             {
                 return corrupt("incorrect mainnet Firewood checkpoint");
             }
-            let bytes = match json.get("code_bytes") {
-                Some(v) => v.as_u64().ok_or_else(|| Error::Corrupt("checkpoint.json code_bytes".into()))?,
-                None => 3_198_990_297,
-            };
-            (1, root, bytes)
+            (1, root, 3_198_990_297)
         } else {
             let network = match json["network_id"].as_u64() {
                 Some(id @ (1 | 5)) => id,

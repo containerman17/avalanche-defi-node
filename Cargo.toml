@@ -1,5 +1,6 @@
 [package]
 name = "avalanche-defi-node"
+default-run = "defi-node"
 version = "0.1.0"
 edition = "2021"
 license-file = "LICENSE.md"

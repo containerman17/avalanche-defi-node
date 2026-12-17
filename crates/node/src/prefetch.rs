@@ -577,7 +577,10 @@ fn run_job(st: &RwLock<Store>, net: Net, mode: Mode, tune: Tune, rd: Option<&Syn
         return o;
     }
     let base = match st.try_read() {
-        Ok(g) => g.base_arc(),
+        Ok(g) => match g.flat_base() {
+            Some(base) => base.clone(),
+            None => return o,
+        },
         Err(_) => {
             o.busy_start = true;
             return o;

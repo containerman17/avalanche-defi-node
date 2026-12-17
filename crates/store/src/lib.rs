@@ -1,5 +1,5 @@
-//! The DeFi node's state store: flat sorted base (mmap) + RAM overlay + write log + cut
-//! trie for the Ethereum MPT state root. Ideas copied from the Go "faster firewood" store.
+//! C-Chain current state in Firewood 9000 or a flat base. Both use the same
+//! recovery log and sealed history.
 
 pub mod archive;
 pub mod base;

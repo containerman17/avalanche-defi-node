@@ -116,6 +116,22 @@ pub(crate) fn read_gas_log(store: &Store) -> BTreeMap<u64, u64> {
     s.lines().filter_map(|l| l.split_once(' ')).filter_map(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).collect()
 }
 
+// A process killed inside a gas append can leave an unterminated record for a future block.
+// Keep the next complete record separate so it wins when the same height is executed again.
+pub(crate) fn open_gas_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::FileExt;
+    let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let len = f.metadata()?.len();
+    if len != 0 {
+        let mut last = [0];
+        f.read_exact_at(&mut last, len - 1)?;
+        if last != [b'\n'] {
+            f.write_all(b"\n")?;
+        }
+    }
+    Ok(f)
+}
+
 struct Blocks<'a> {
     src: &'a Source,
     cache: BTreeMap<u64, CBlock>,
@@ -195,7 +211,7 @@ pub fn run(st: &RwLock<Store>, src: &Source, cfg: &Cfg, snap: Option<&SnapHeader
         let tip = Tip { height: start, hash: parent_hash, header: parent_header.clone(), clock, done_ns: buddy::clock::wall_ns() };
         f(&st.read().unwrap(), None, &tip).context("start check")?;
     }
-    let mut gas_log = std::fs::OpenOptions::new().create(true).append(true).open(&gas_path)?;
+    let mut gas_log = open_gas_log(&gas_path)?;
     let hashes = Hashes { known: std::cell::RefCell::new(known_hashes), fallback: Box::new(move |n| src.hash(n)) };
     hashes.put(start, parent_hash);
     let codes = CodeCache::default();
@@ -287,7 +303,7 @@ pub fn run(st: &RwLock<Store>, src: &Source, cfg: &Cfg, snap: Option<&SnapHeader
         let t2 = Instant::now();
         clock = sae::clock::step(&clock, h, gas_consumed)?.after;
         let mut store = st.write().unwrap();
-        writeln!(gas_log, "{n} {gas_consumed}")?;
+        gas_log.write_all(format!("{n} {gas_consumed}\n").as_bytes())?;
         store.set_block_time(n, blk.header.time);
         let root = if store.archive() {
             // archive mode keeps the raw block bytes in the log record (re-encoded: this

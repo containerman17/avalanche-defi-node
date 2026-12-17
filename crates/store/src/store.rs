@@ -433,7 +433,13 @@ pub(crate) fn no_tries() -> &'static HashMap<H256, Arc<CutTrie>> {
 impl Config {
     /// Incomplete or mixed directories must never trigger a flat snapshot import.
     pub fn is_firewood_dir(dir: &Path) -> Result<bool> {
-        let wood = dir.join("checkpoint.json").try_exists()? || dir.join("firewood").try_exists()? || dir.join("firewood.anchor").try_exists()?;
+        let mut wood = false;
+        for name in ["checkpoint.json", "firewood", "firewood.db", "firewood.anchor", "code.bin", "code.delta"] {
+            if dir.join(name).try_exists()? {
+                wood = true;
+                break;
+            }
+        }
         if wood && dir.join(MANIFEST).try_exists()? {
             return Err(Error::Invalid("mixed Firewood and flat database".into()));
         }
@@ -978,6 +984,7 @@ impl Store {
     }
 
     /// The base reader and the frozen overlay (tests: reads on both sides of the frontier).
+    /// Flat stores only. Use `at(None)` for current reads on either backend.
     pub fn reader(&self) -> (Reader, Option<Arc<Overlay>>) {
         (self.backend.flat().clone(), self.frozen.clone())
     }
@@ -1841,7 +1848,6 @@ impl Store {
         Ok(crate::node::root_of(&keys, &vs))
     }
 
-    /// The base in use (page cache checks in tests and tools).
     /// A digest of the live overlay (accounts with state, wipe flag, slots and storage root;
     /// codes), the trie shapes (account trie depth; each cut trie's owner, depth and root)
     /// and the re-cut flags waiting for the epoch end: two stores with the same digest hold
@@ -1882,7 +1888,7 @@ impl Store {
         &self.backend.flat().cur
     }
 
-    /// The base, shared (for a side thread's working set scan without the store lock; the
+    /// Flat stores only. The base, shared (for a side thread's working set scan without the store lock; the
     /// holder of the last reference calls `Base::release_pages` before dropping it).
     pub fn base_arc(&self) -> Arc<Base> {
         self.backend.flat().cur.clone()
