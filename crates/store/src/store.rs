@@ -809,19 +809,22 @@ impl Store {
                 let v1 = wal::any_v1(&w.path)?;
                 if v1 || n >= self.cfg.section_max {
                     println!("ARCHIVE CUT at start: open log section from {} holds {n} blocks{}: sealed, archive records start in a new section from {}", w.first, if v1 { " with old-format records (no history here)" } else { "" }, self.height + 1);
-                    self.cut()?;
+                    // The startup pass below owns every sealed index, including this one.
+                    self.seal_section()?;
                 }
             }
             let open = self.wal.as_ref().map(|w| w.first);
             let sealed: Vec<PathBuf> = wal::segments(&self.cfg.dir)?.into_iter().filter(|(f, _)| Some(*f) != open).map(|x| x.1).collect();
             let (failed, dir, adir, base) = (self.archive_failed.clone(), self.cfg.dir.clone(), self.cfg.archive_dir.clone(), self.base_height);
             let (keep_s, tf) = (self.cfg.keep_s, self.cfg.time_of.clone());
+            let prior = std::mem::take(&mut self.index_jobs);
             self.index_jobs.push(std::thread::spawn(move || {
+                // Re-enabling history can overlap jobs started before it was disabled.
+                let mut r = Self::finish_index(prior);
                 // the history trim first (no index is built for a section it deletes); the
                 // newest block time is not known yet: the newest sealed section's stands in
                 trim_sections(&failed, &dir, adir.as_deref(), base, None, keep_s, &tf);
                 // every section is tried; the first error is returned (each printed at once)
-                let mut r = Ok(());
                 for p in sealed {
                     if !p.exists() {
                         continue; // moved to the archive dir meanwhile (a fold commit)
@@ -932,16 +935,21 @@ impl Store {
         self.cfg.fold_log = bytes;
     }
 
-    fn cut(&mut self) -> Result<()> {
+    fn seal_section(&mut self) -> Result<Option<PathBuf>> {
         let w = self.wal.as_mut().unwrap();
         if w.first == self.height + 1 {
-            return Ok(()); // empty open section: nothing to seal
+            return Ok(None); // empty open section: nothing to seal
         }
         // on the log thread: sync, then the next section (archive mode reads the sealed one
         // at once, so it waits)
         self.sealed.push((self.height, w.bytes));
         let sealed = w.seal(&self.cfg.dir, self.height, self.cfg.archive)?;
         if self.is_firewood() { self.seal_firewood(); }
+        Ok(Some(sealed))
+    }
+
+    fn cut(&mut self) -> Result<()> {
+        let Some(sealed) = self.seal_section()? else { return Ok(()) };
         if self.cfg.archive {
             self.reap_index();
             let failed = self.archive_failed.clone();

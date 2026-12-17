@@ -336,3 +336,23 @@ fn final_scans_match_flat_base_plus_overlay() -> Result<()> {
     fw.close()?;
     flat.close()
 }
+
+#[test]
+fn reopen_full_unsealed_section() -> Result<()> {
+    let (_tmp, mut cfg) = fixture();
+    cfg.archive = true;
+    // Simulate exit after the last append but before cutting the section.
+    cfg.section_max = 3;
+    let mut s = Store::open(cfg.clone())?;
+    s.apply_block_raw(&contract(), b"2")?;
+    s.apply_block_raw(&block(3, AcctChange::None, false, &[(1, 8)]), b"3")?;
+    s.close()?;
+    cfg.section_max = 2;
+    let mut s = Store::open(cfg.clone())?;
+    assert_eq!(s.index_jobs.len(), 1);
+    s.wait_index()?;
+    assert_eq!(s.archive_failures(), 0);
+    assert!(archive::index_sane(&cfg.dir.join(wal::seg_name(2))));
+    assert_eq!(archive::Archive::at(&s)?.block_raw(3)?, b"3");
+    s.close()
+}
