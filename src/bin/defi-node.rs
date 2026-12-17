@@ -178,7 +178,11 @@ fn main() -> Result<()> {
         libc::signal(libc::SIGTERM, on_signal as *const () as usize);
         libc::signal(libc::SIGINT, on_signal as *const () as usize);
     }
-    let snap_path = Path::new(need(&a, "--snap")?).to_path_buf();
+    let snap_path = Path::new(if store::Config::is_firewood_dir(&db)? {
+        "NONE"
+    } else {
+        need(&a, "--snap")?
+    }).to_path_buf();
     let (mut store, snap) = node::db::open_db(&snap_path, &db, a.iter().any(|x| x == "--replay-check-every-block"))?;
     // archive mode from --keep-days-history (default keep all, 0 = pruned); fold triggers: node::db::fold_flags (--fold-mem-mb, --fold-log-mb, --fold-every)
     node::db::archive_on(&mut store, &a)?;
@@ -218,6 +222,7 @@ fn main() -> Result<()> {
         }
         Ok(())
     };
+    let mut sampler = None;
     let r = match &src {
         Some(src) => node::run::run(&sh.store, src, &cfg, snap.as_ref(), std::collections::BTreeMap::new(), Some(&mut hook)).map(|r| r.summary()),
         None => {
@@ -239,7 +244,7 @@ fn main() -> Result<()> {
                 let o = follower::follower::Opts { dir, chain: fnet.c_chain(), discovery: !a.iter().any(|x| x == "--no-discovery"), log: !quiet, net_log: a.iter().any(|x| x == "--net-log"), dq_log: a.iter().any(|x| x == "--dq-log"), p_snapshot: None, sched: Some(native_sched(&a)?), name_accepted: flag(&a, "--native-name") != Some("preferred"), p_beacons: None };
                 let (mut feed, txout, shared) = follower::start_with(o, allow_mainnet)?;
                 follower::serve_http(http_addr, &shared);
-                sample_store(sh.clone(), shared.clone());
+                sampler = Some(sample_store(sh.clone(), shared.clone())?);
                 if let Some(p) = flag(&a, "--native-tx-file") {
                     tx_file(p.into(), txout, landed.clone());
                 }
@@ -263,6 +268,7 @@ fn main() -> Result<()> {
     }
     // stopped by a signal: close the store (log sync)
     node::run::STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(handle) = sampler { let _ = handle.join(); }
     match Arc::try_unwrap(sh) {
         Ok(sh) => sh.store.into_inner().unwrap().close()?,
         Err(sh) => {
@@ -308,10 +314,10 @@ mod tests {
 
 /// The store's numbers for `/metrics`, about once a second: `try_read` only, so
 /// a second the block path holds the store is skipped (the last numbers stay).
-fn sample_store(sh: std::sync::Arc<Shared>, f: std::sync::Arc<follower::Shared>) {
-    let _ = std::thread::Builder::new().name("store-metrics".into()).spawn(move || {
+fn sample_store(sh: std::sync::Arc<Shared>, f: std::sync::Arc<follower::Shared>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("store-metrics".into()).spawn(move || {
         let mut last: Option<follower::http::StoreNums> = None;
-        loop {
+        while !node::run::STOP.load(std::sync::atomic::Ordering::Relaxed) {
             std::thread::sleep(Duration::from_secs(1));
             let Ok(s) = sh.store.try_read() else { continue };
             let mut n = follower::http::StoreNums { height: s.height(), height_at_ns: 0, overlay_bytes: s.overlay_bytes(), live_bytes: s.live_bytes(), log_bytes: s.log_bytes(), fold_count: s.fold_count(), fold_requested: s.fold_requested(), fold_running: s.fold_running(), sections: 0, block_majflt: node::layers::BLOCK_MAJFLT.load(std::sync::atomic::Ordering::Relaxed) };
@@ -325,5 +331,5 @@ fn sample_store(sh: std::sync::Arc<Shared>, f: std::sync::Arc<follower::Shared>)
             *f.store.lock().unwrap() = Some(n.clone());
             last = Some(n);
         }
-    });
+    })
 }

@@ -143,7 +143,7 @@ impl Blocks<'_> {
 
 /// The gas clock after block `start`: seeded from the first later header whose marker names
 /// a height s <= start, then stepped to `start` with the logged gas of s+1..=start.
-fn seed_clock(bl: &mut Blocks, start: u64, gas: &BTreeMap<u64, u64>) -> Result<GasTime> {
+fn seed_clock(bl: &mut Blocks, start: u64, gas: &BTreeMap<u64, u64>, st: &RwLock<Store>, net: Net) -> Result<GasTime> {
     let mut headers: BTreeMap<u64, CHeader> = BTreeMap::new();
     for n in start.saturating_sub(64)..=start + 64 {
         match bl.peek(n)? {
@@ -154,6 +154,7 @@ fn seed_clock(bl: &mut Blocks, start: u64, gas: &BTreeMap<u64, u64>) -> Result<G
             None => {}
         }
     }
+    ensure!(crate::db::check_firewood(&st.read().unwrap(), net, &headers)?, "no accepted settlement for Firewood checkpoint {start}");
     seed_from(&headers, start, gas)
 }
 
@@ -189,7 +190,7 @@ pub fn run(st: &RwLock<Store>, src: &Source, cfg: &Cfg, snap: Option<&SnapHeader
         let s = st.read().unwrap();
         (gas_log_path(&s), read_gas_log(&s), s.config().dir.join("FOLD"))
     };
-    let mut clock = seed_clock(&mut bl, start, &gas)?;
+    let mut clock = seed_clock(&mut bl, start, &gas, st, cfg.net)?;
     if let Some(f) = extra.as_deref_mut() {
         let tip = Tip { height: start, hash: parent_hash, header: parent_header.clone(), clock, done_ns: buddy::clock::wall_ns() };
         f(&st.read().unwrap(), None, &tip).context("start check")?;
@@ -286,6 +287,7 @@ pub fn run(st: &RwLock<Store>, src: &Source, cfg: &Cfg, snap: Option<&SnapHeader
         let t2 = Instant::now();
         clock = sae::clock::step(&clock, h, gas_consumed)?.after;
         let mut store = st.write().unwrap();
+        writeln!(gas_log, "{n} {gas_consumed}")?;
         store.set_block_time(n, blk.header.time);
         let root = if store.archive() {
             // archive mode keeps the raw block bytes in the log record (re-encoded: this
@@ -297,12 +299,11 @@ pub fn run(st: &RwLock<Store>, src: &Source, cfg: &Cfg, snap: Option<&SnapHeader
             store.apply_block(&w)?
         };
         let t3 = Instant::now();
-        writeln!(gas_log, "{n} {gas_consumed}")?;
         if cfg.fold_every > 0 && n % cfg.fold_every == 0 {
             store.request_fold_by("every");
         }
         // a FOLD file in the db dir asks for one fold (frozen at the next epoch end)
-        if fold_t.is_none() && fold_file.exists() {
+        if !store.is_firewood() && fold_t.is_none() && fold_file.exists() {
             std::fs::remove_file(&fold_file)?;
             if !store.request_fold_by("file") {
                 println!("FOLD file after block {n}: a fold is already requested or running, ignored");

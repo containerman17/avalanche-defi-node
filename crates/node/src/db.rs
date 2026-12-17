@@ -2,7 +2,7 @@
 //! db (a MANIFEST is there) opens from its base + log alone and the snapshot is not read,
 //! so the snapshot file may be gone (the edges keep only its .sha256).
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::path::Path;
 use store::snapshot::{self, SnapHeader};
 use store::{Config, Store};
@@ -26,7 +26,7 @@ pub fn snap_header(p: &Path) -> Result<SnapHeader> {
 /// every logged block one by one (slow); else it merges each epoch's writes and checks the
 /// root once per epoch end.
 pub fn open_db(snap: &Path, db: &Path, every_block: bool) -> Result<(Store, Option<SnapHeader>)> {
-    let (mut cfg, h) = if db.join("MANIFEST").exists() {
+    let (mut cfg, h) = if Config::is_firewood_dir(db)? || db.join("MANIFEST").exists() {
         (Config::existing(db)?, None)
     } else {
         let h = snap_header(snap)?;
@@ -41,6 +41,10 @@ pub fn open_db(snap: &Path, db: &Path, every_block: bool) -> Result<(Store, Opti
     cfg.replay_every_block = every_block;
     let t = std::time::Instant::now();
     let s = Store::open(cfg)?;
+    if s.is_firewood() {
+        println!("OPEN {}: Firewood 9000 height {} root {} in {:.2} s, {} WAL blocks replayed", db.display(), s.height(), store::hex(&s.root()), t.elapsed().as_secs_f64(), s.replay.blocks);
+        return Ok((s, None));
+    }
     println!("OPEN {}: height {} root {} in {:.2} s, {} logged blocks replayed ({}){}", db.display(), s.height(), store::hex(&s.root()), t.elapsed().as_secs_f64(), s.stats.blocks, if every_block { "every block checked" } else { "merged, root checked per epoch" }, if h.is_none() { " (existing db: base + log, snapshot not read)" } else { "" });
     println!("OPEN {}", s.replay);
     // the page cache before the first block: the base pages of the keys written since the
@@ -57,6 +61,33 @@ pub fn open_db(snap: &Path, db: &Path, every_block: bool) -> Result<(Store, Opti
         println!("WARM {} accounts, {} slots, {} contracts: keys {} MB planned {} MB read, whole contracts {} MB planned {} MB read, {:.2} s", w.accts, w.slots, w.contracts, w.keys.0 >> 20, w.keys.1 >> 20, w.whole.0 >> 20, w.whole.1 >> 20, w.ms / 1e3);
     }
     Ok((s, h))
+}
+
+/// SAE identifies the state by settled height. An unrelated or skipped height cannot seed execution.
+pub(crate) fn check_firewood(s: &Store, net: sae::net::Net, headers: &std::collections::BTreeMap<u64, sae::header::CHeader>) -> Result<bool> {
+    if !s.is_firewood() {
+        return Ok(true);
+    }
+    let n = s.height();
+    ensure!(s.config().network_id == net.config().network_id as u64, "Firewood checkpoint network differs from {}", net.name());
+    let mut parent = alloy_primitives::B256::from(s.block_hash());
+    ensure!(headers.get(&n).is_some_and(|h| h.number == n && h.hash() == parent), "Firewood block hash mismatch at {n}");
+    if !s.firewood_checkpoint() {
+        return Ok(true);
+    }
+    for i in n + 1..=n + 64 {
+        let Some(h) = headers.get(&i) else { return Ok(false) };
+        ensure!(h.number == i && h.parent_hash == parent, "Firewood checkpoint: broken chain at block {i}");
+        let owner = sae::settle::root_owner(h);
+        ensure!(owner <= n, "no accepted header settles Firewood checkpoint {n} (skipped at {i})");
+        if owner == n {
+            ensure!(h.root.0 == s.root(), "wrong state root after block {n} (Firewood checkpoint, header {i})");
+            println!("FIREWOOD checkpoint {n} settled by {i} root {}", h.root);
+            return Ok(true);
+        }
+        parent = h.hash();
+    }
+    anyhow::bail!("no settlement for Firewood checkpoint {n} within 64 blocks")
 }
 
 /// `--keep-days-history N` when absent (keep every sealed log section).
@@ -129,6 +160,10 @@ pub const FOLD_FLAGS: &[&str] = &["--fold-mem-mb", "--fold-log-mb", "--fold-ever
 
 pub fn fold_flags(s: &mut Store, a: &[String]) -> Result<u64> {
     let flag = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1));
+    if s.is_firewood() {
+        println!("FIREWOOD pruning enabled, flat base fold and access log flags inactive");
+        return Ok(0);
+    }
     let mb: u64 = flag("--fold-mem-mb").map(|x| x.parse()).transpose().context("--fold-mem-mb")?.unwrap_or(256);
     let log: u64 = flag("--fold-log-mb").map(|x| x.parse()).transpose().context("--fold-log-mb")?.unwrap_or(4096);
     let every: u64 = flag("--fold-every").map(|x| x.parse()).transpose().context("--fold-every")?.unwrap_or(0);

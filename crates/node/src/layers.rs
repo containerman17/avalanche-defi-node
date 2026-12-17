@@ -274,6 +274,7 @@ pub fn run_layers(st: &RwLock<Store>, feed: &mut dyn Feed, cfg: &LCfg, snap: Opt
     if cfg.prefetch == crate::prefetch::Mode::Off {
         return run_layers_in(st, feed, cfg, snap, known_hashes, hook, None);
     }
+    ensure!(!st.read().unwrap().is_firewood(), "Firewood has no flat base pages for --prefetch");
     std::thread::scope(|s| {
         let pf = crate::prefetch::Prefetcher::start(s, st, cfg.net, cfg.prefetch, cfg.prefetch_tune);
         let r = run_layers_in(st, feed, cfg, snap, known_hashes, hook, Some(&pf));
@@ -285,6 +286,7 @@ pub fn run_layers(st: &RwLock<Store>, feed: &mut dyn Feed, cfg: &LCfg, snap: Opt
 #[allow(clippy::too_many_arguments)]
 fn run_layers_in<'a>(st: &'a RwLock<Store>, feed: &mut dyn Feed, cfg: &'a LCfg, snap: Option<&'a SnapHeader>, known_hashes: BTreeMap<u64, B256>, hook: Option<&mut Check>, pf: Option<&'a crate::prefetch::Prefetcher>) -> Result<LReport> {
     let start = st.read().unwrap().height();
+    let checkpoint = st.read().unwrap().firewood_checkpoint();
     let (gas_path, gas, fold_file) = {
         let s = st.read().unwrap();
         (gas_log_path(&s), read_gas_log(&s), s.config().dir.join("FOLD"))
@@ -316,7 +318,7 @@ fn run_layers_in<'a>(st: &'a RwLock<Store>, feed: &mut dyn Feed, cfg: &'a LCfg, 
             Event::Disconnected(_) => connected = false,
             Event::Fatal(e) => bail!("buddy: {e}"),
             Event::Block(b) if b.height <= start => {
-                if b.backfill || !headers.contains_key(&b.height) {
+                if b.backfill || ((!checkpoint || b.status == buddy::Status::Accepted) && !headers.contains_key(&b.height)) {
                     headers.insert(b.height, (b.block.header.clone(), b.hash, b.parent));
                 }
             }
@@ -328,8 +330,14 @@ fn run_layers_in<'a>(st: &'a RwLock<Store>, feed: &mut dyn Feed, cfg: &'a LCfg, 
         let mut hs: BTreeMap<u64, CHeader> = headers.iter().map(|(n, x)| (*n, x.0.clone())).collect();
         for e in &held {
             if let Event::Block(b) = e {
-                hs.entry(b.height).or_insert_with(|| b.block.header.clone());
+                if !checkpoint || b.backfill || b.status == buddy::Status::Accepted {
+                    hs.entry(b.height).or_insert_with(|| b.block.header.clone());
+                }
             }
+        }
+        if !crate::db::check_firewood(&st.read().unwrap(), cfg.net, &hs)? {
+            ensure!(!hs.contains_key(&(start + 64)), "incomplete settlement chain for Firewood checkpoint {start}");
+            continue;
         }
         match seed_from(&hs, start, &gas) {
             Ok(c) => break (c, hash),
@@ -758,6 +766,8 @@ impl Loop<'_, '_> {
             }
         }
         let t = Instant::now();
+        // A process exit after WAL sync must leave enough gas history to restart.
+        writeln!(self.gas_log, "{n} {}", l.gas)?;
         store.set_block_time(n, l.b.block.header.time);
         // archive mode keeps the raw block bytes in the log record
         let root = if store.archive() { store.apply_block_raw(&l.w, &l.b.raw)? } else { store.apply_block(&l.w)? };
@@ -766,11 +776,10 @@ impl Loop<'_, '_> {
             eprintln!("LAYER ROOT MISMATCH at block {n} {}: layer {} store {}", l.b.hash, hex(&l.root), hex(&root));
             bail!("wrong state root after block {n}: the layer root differs from the persisted one: hard stop");
         }
-        writeln!(self.gas_log, "{n} {}", l.gas)?;
         if self.cfg.fold_every > 0 && n % self.cfg.fold_every == 0 {
             store.request_fold_by("every");
         }
-        if self.fold_t.is_none() && self.fold_file.exists() {
+        if !store.is_firewood() && self.fold_t.is_none() && self.fold_file.exists() {
             std::fs::remove_file(&self.fold_file)?;
             if !store.request_fold_by("file") {
                 println!("FOLD file after block {n}: a fold is already requested or running, ignored");
