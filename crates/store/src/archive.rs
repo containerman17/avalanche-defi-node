@@ -59,6 +59,11 @@ pub(crate) fn put_acct_old(out: &mut Vec<u8>, a: &AccountWrite, live: &Overlay, 
         Some(AcctState::Deleted) => None,
         _ => below_acct(frozen, base, &a.key)?,
     };
+    put_account(out, old);
+    Ok(())
+}
+
+pub(crate) fn put_account(out: &mut Vec<u8>, old: Option<Account>) {
     match old {
         None => out.push(1),
         Some(x) => {
@@ -69,7 +74,6 @@ pub(crate) fn put_acct_old(out: &mut Vec<u8>, a: &AccountWrite, live: &Overlay, 
             out.push(x.multicoin as u8);
         }
     }
-    Ok(())
 }
 
 pub(crate) fn put_wiped(out: &mut Vec<u8>, gone: &[(H256, H256)]) {
@@ -625,8 +629,9 @@ struct Sec {
 /// A read-only view of a store directory: the manifest's base (height H) and every log
 /// section (in the db dir and, when given, the archive dir of moved sealed sections).
 /// Answers the value of a key at any block N <= H that the sections cover.
-pub struct Archive {
-    base: Base,
+pub struct Archive<B = Base> {
+    base: B,
+    value: fn(&B, &Key) -> Result<Value>,
     base_height: u64,
     secs: Vec<Sec>,
     adir: Option<PathBuf>,
@@ -651,33 +656,10 @@ impl Archive {
         }
         let h = u64::from_le_bytes(b[..8].try_into().unwrap());
         let base = Base::open(&dir.join(format!("base-{h:020}.bin")))?;
-        let mut segs = wal::segments(dir)?;
-        let open = segs.last().map(|x| x.0);
-        if let Some(ad) = adir {
-            let have: std::collections::BTreeSet<u64> = segs.iter().map(|x| x.0).collect();
-            segs.extend(wal::segments(ad)?.into_iter().filter(|x| !have.contains(&x.0)));
-            segs.sort();
-        }
-        let secs = segs.into_iter().map(|(first, path)| Sec { first, path, last: Some(first) == open, idx: OnceLock::new() }).collect();
-        Ok(Archive { base, base_height: h, secs, adir: adir.map(|p| p.to_owned()), fwd_codes: OnceLock::new() })
-    }
-
-    /// The section's log path; a file moved to the archive dir after this view was opened
-    /// is found there.
-    fn log_path(&self, i: usize) -> PathBuf {
-        let p = &self.secs[i].path;
-        match (&self.adir, p.file_name()) {
-            (Some(ad), Some(f)) if !p.exists() && ad.join(f).exists() => ad.join(f),
-            _ => p.clone(),
-        }
-    }
-
-    fn sec_name(&self, i: usize) -> String {
-        self.secs[i].path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
-    }
-
-    pub fn base_height(&self) -> u64 {
-        self.base_height
+        Self::with_base(base, h, dir, adir, |b, key| Ok(match key {
+            Key::Acct(a) => Value::Acct(b.account(a)?.map(|r| r.acct)),
+            Key::Slot(a, s) => Value::Slot(b.slot(a, s)?.unwrap_or([0; 32])),
+        }))
     }
 
     /// The base file (its mapping: residency and page drops of a replay build).
@@ -706,6 +688,87 @@ impl Archive {
             return Ok(self.fwd_codes.get().unwrap().get(h).cloned());
         }
         Ok(None)
+    }
+
+    /// Number of storage frames of the base (tools: `base_frame_entries` per thread).
+    pub fn base_frames(&self) -> u64 {
+        self.base.h.n_frames
+    }
+
+    /// Every (account hash, slot hash, value) of base storage frame i (tools: pool discovery by
+    /// the addresses that state refers to).
+    pub fn base_frame_entries(&self, i: u64, f: impl FnMut(&H256, &H256, &[u8])) -> Result<()> {
+        self.base.frame_entries(i, f)
+    }
+
+    /// Every (slot hash, value) of an account hash in the base (tools).
+    pub fn base_slots_of(&self, a: &H256, out: &mut Vec<(H256, H256)>) -> Result<()> {
+        self.base.slots_range(a, &[0u8; 32], None, out)
+    }
+
+    /// The base's account record of an account hash (tools).
+    pub fn base_account(&self, k: &H256) -> Result<Option<crate::base::AcctRec>> {
+        self.base.account(k)
+    }
+
+    /// Every code of the base, in hash order (tools: pool discovery by code).
+    pub fn base_codes(&self, mut f: impl FnMut(&H256, &[u8])) -> Result<()> {
+        for i in 0..self.base.h.n_codes {
+            let (h, c) = self.base.code_at(i)?;
+            f(&h, c);
+        }
+        Ok(())
+    }
+
+}
+
+impl<'a> Archive<&'a crate::Store> {
+    /// Historical reads under the store lock. A second Firewood open would compete with the writer.
+    pub fn at(store: &'a crate::Store) -> Result<Self> {
+        let cfg = store.config();
+        Self::with_base(store, store.height(), &cfg.dir, cfg.archive_dir.as_deref(), |s, key| {
+            let current = s.at(None);
+            Ok(match key {
+                Key::Acct(a) => Value::Acct(current.account_hashed(a)?),
+                Key::Slot(a, k) => Value::Slot(current.storage_hashed(a, k)?),
+            })
+        })
+    }
+
+    pub fn base_code(&self, h: &H256) -> Result<Option<Vec<u8>>> {
+        Ok(self.base.at(None).code(h)?.map(|c| c.to_vec()))
+    }
+}
+
+impl<B> Archive<B> {
+    fn with_base(base: B, h: u64, dir: &Path, adir: Option<&Path>, value: fn(&B, &Key) -> Result<Value>) -> Result<Self> {
+        let mut segs = wal::segments(dir)?;
+        let open = segs.last().map(|x| x.0);
+        if let Some(ad) = adir {
+            let have: std::collections::BTreeSet<u64> = segs.iter().map(|x| x.0).collect();
+            segs.extend(wal::segments(ad)?.into_iter().filter(|x| !have.contains(&x.0)));
+            segs.sort();
+        }
+        let secs = segs.into_iter().map(|(first, path)| Sec { first, path, last: Some(first) == open, idx: OnceLock::new() }).collect();
+        Ok(Archive { base, value, base_height: h, secs, adir: adir.map(|p| p.to_owned()), fwd_codes: OnceLock::new() })
+    }
+
+    /// The section's log path; a file moved to the archive dir after this view was opened
+    /// is found there.
+    fn log_path(&self, i: usize) -> PathBuf {
+        let p = &self.secs[i].path;
+        match (&self.adir, p.file_name()) {
+            (Some(ad), Some(f)) if !p.exists() && ad.join(f).exists() => ad.join(f),
+            _ => p.clone(),
+        }
+    }
+
+    fn sec_name(&self, i: usize) -> String {
+        self.secs[i].path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
+    }
+
+    pub fn base_height(&self) -> u64 {
+        self.base_height
     }
 
     /// The last block the sections hold (at least the base height): forward reads reach it.
@@ -749,40 +812,7 @@ impl Archive {
             hi = s.first - 1;
             i = i.checked_sub(1).ok_or_else(|| Error::Invalid(format!("blocks {}..={hi} are in no log section", h + 1)))?;
         }
-        Ok(match key {
-            Key::Acct(a) => Value::Acct(self.base.account(a)?.map(|r| r.acct)),
-            Key::Slot(a, s) => Value::Slot(self.base.slot(a, s)?.unwrap_or([0; 32])),
-        })
-    }
-
-    /// Number of storage frames of the base (tools: `base_frame_entries` per thread).
-    pub fn base_frames(&self) -> u64 {
-        self.base.h.n_frames
-    }
-
-    /// Every (account hash, slot hash, value) of base storage frame i (tools: pool discovery by
-    /// the addresses that state refers to).
-    pub fn base_frame_entries(&self, i: u64, f: impl FnMut(&H256, &H256, &[u8])) -> Result<()> {
-        self.base.frame_entries(i, f)
-    }
-
-    /// Every (slot hash, value) of an account hash in the base (tools).
-    pub fn base_slots_of(&self, a: &H256, out: &mut Vec<(H256, H256)>) -> Result<()> {
-        self.base.slots_range(a, &[0u8; 32], None, out)
-    }
-
-    /// The base's account record of an account hash (tools).
-    pub fn base_account(&self, k: &H256) -> Result<Option<crate::base::AcctRec>> {
-        self.base.account(k)
-    }
-
-    /// Every code of the base, in hash order (tools: pool discovery by code).
-    pub fn base_codes(&self, mut f: impl FnMut(&H256, &[u8])) -> Result<()> {
-        for i in 0..self.base.h.n_codes {
-            let (h, c) = self.base.code_at(i)?;
-            f(&h, c);
-        }
-        Ok(())
+        (self.value)(&self.base, key)
     }
 
     /// The section's index: its file when that is whole and matches the log, else built
@@ -836,7 +866,7 @@ impl Archive {
         Ok((w, olds.to_vec(), raw.to_vec()))
     }
 
-    /// The value of `key` after block `n` (n <= base height).
+    /// The value of `key` after block `n`.
     pub fn get(&self, key: &Key, n: u64) -> Result<Value> {
         let h = self.base_height;
         if n > h {
@@ -875,10 +905,7 @@ impl Archive {
         if next <= h {
             return Err(Error::Invalid(format!("blocks {next}..={h} are in no log section")));
         }
-        Ok(match key {
-            Key::Acct(a) => Value::Acct(self.base.account(a)?.map(|r| r.acct)),
-            Key::Slot(a, s) => Value::Slot(self.base.slot(a, s)?.unwrap_or([0; 32])),
-        })
+        (self.value)(&self.base, key)
     }
 
     /// The raw block bytes of block n (empty when the block was applied without them).

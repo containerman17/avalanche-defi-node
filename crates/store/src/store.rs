@@ -1,4 +1,8 @@
-//! The store: base + overlay + write log + cut tries; the executor's interface.
+//! Current state in Firewood or a flat base. Both use the same recovery and archive records.
+
+mod wood;
+
+use wood::{Seed, Wood};
 
 use crate::base::{Base, Writer};
 pub use crate::fold::FoldCache;
@@ -238,11 +242,25 @@ struct FoldJob {
     h: JoinHandle<Result<(Base, FoldCache)>>,
 }
 
+pub(crate) enum Backend {
+    Flat(Reader),
+    Firewood(Box<Wood>),
+}
+
+impl Backend {
+    pub(crate) fn flat(&self) -> &Reader {
+        match self {
+            Self::Flat(r) => r,
+            Self::Firewood(_) => panic!("flat base API on a Firewood store"),
+        }
+    }
+}
+
 pub struct Store {
     pub(crate) cfg: Config,
     /// every base read: the base, or during a fold the old and the new base split at the
     /// moving frontier
-    pub(crate) base: Reader,
+    pub(crate) backend: Backend,
     base_height: u64,
     pub(crate) acct: Arc<CutTrie>,
     pub(crate) tries: HashMap<H256, Arc<CutTrie>>,
@@ -413,10 +431,23 @@ pub(crate) fn no_tries() -> &'static HashMap<H256, Arc<CutTrie>> {
 }
 
 impl Config {
+    /// Incomplete or mixed directories must never trigger a flat snapshot import.
+    pub fn is_firewood_dir(dir: &Path) -> Result<bool> {
+        let wood = dir.join("checkpoint.json").try_exists()? || dir.join("firewood").try_exists()? || dir.join("firewood.anchor").try_exists()?;
+        if wood && dir.join(MANIFEST).try_exists()? {
+            return Err(Error::Invalid("mixed Firewood and flat database".into()));
+        }
+        Ok(wood)
+    }
+
     /// The config of an existing db (a MANIFEST is there): five_fields and network_id come
     /// from its manifest base's header, so no snapshot file is needed to reopen it.
     pub fn existing(dir: impl Into<PathBuf>) -> Result<Config> {
         let mut c = Config::new(dir);
+        if Self::is_firewood_dir(&c.dir)? {
+            c.network_id = Seed::read(&c.dir)?.network_id;
+            return Ok(c);
+        }
         let h = crate::base::Header::read(&c.dir.join(base_name(read_manifest(&c.dir)?)))?;
         c.five_fields = h.five_fields;
         c.network_id = h.network_id;
@@ -425,9 +456,72 @@ impl Config {
 }
 
 impl Store {
-    /// Opens the store: manifest base + top, then the write log forward. Every replayed
+    fn init(cfg: Config, backend: Backend, bh: u64, block_hash: H256, root: H256, acct: CutTrie, tries: HashMap<H256, Arc<CutTrie>>) -> Self {
+        Store {
+            base_height: bh,
+            height: bh,
+            block_hash,
+            roots: VecDeque::from([(bh, root)]),
+            backend,
+            acct: Arc::new(acct),
+            tries,
+            live: Overlay::default(),
+            frozen: None,
+            wal: None,
+            settled: bh,
+            fold_req: false,
+            fold: None,
+            commit_job: None,
+            pending: None,
+            base_time: read_base_time(&cfg.dir, bh),
+            next_time: None,
+            head_time: None,
+            settled_at: Default::default(),
+            grow: BTreeSet::new(),
+            over: BTreeSet::new(),
+            acct_over: false,
+            olds: Vec::new(),
+            index_jobs: Vec::new(),
+            archive_failed: Default::default(),
+            live_bytes: 0,
+            frozen_bytes: 0,
+            sealed: Vec::new(),
+            stats: Stats::default(),
+            replay: Replay::default(),
+            roots_t: [0.0; 5],
+            head: None,
+            cfg,
+        }
+    }
+
+    pub fn is_firewood(&self) -> bool {
+        matches!(self.backend, Backend::Firewood(_))
+    }
+
+    pub(crate) fn wood(&self) -> Option<&Wood> {
+        match &self.backend {
+            Backend::Firewood(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// Only flat stores have a base mapping and support the page-based prefetcher.
+    pub fn flat_base(&self) -> Option<&Arc<Base>> {
+        match &self.backend {
+            Backend::Flat(r) => Some(&r.cur),
+            _ => None,
+        }
+    }
+
+    /// Opens current state and recovers the log. Every replayed
     /// block's root must equal the logged one.
     pub fn open(cfg: Config) -> Result<Store> {
+        if cfg.epoch == 0 || cfg.roots_kept == 0 {
+            return Err(Error::Invalid("epoch and roots_kept must be positive".into()));
+        }
+        if Config::is_firewood_dir(&cfg.dir)? {
+            return Self::open_firewood(cfg);
+        }
         let dir = cfg.dir.clone();
         let (bh, prog) = match read_manifest_any(&dir)? {
             Manifest::Base(h) => (h, None),
@@ -495,41 +589,7 @@ impl Store {
             }
         }
         let reader = Reader { cur: base.clone(), fold: resume.as_ref().map(|r| r.0.clone()) };
-        let mut s = Store {
-            base_height: bh,
-            height: bh,
-            block_hash: base.h.block_hash,
-            roots: VecDeque::from([(bh, base.h.state_root)]),
-            base: reader,
-            acct: Arc::new(top.acct),
-            tries: top.tries,
-            live: Overlay::default(),
-            frozen: None,
-            wal: None,
-            settled: bh,
-            fold_req: false,
-            fold: None,
-            commit_job: None,
-            pending: None,
-            base_time: read_base_time(&dir, bh),
-            next_time: None,
-            head_time: None,
-            settled_at: Default::default(),
-            grow: BTreeSet::new(),
-            over: BTreeSet::new(),
-            acct_over: false,
-            olds: Vec::new(),
-            index_jobs: Vec::new(),
-            archive_failed: Default::default(),
-            live_bytes: 0,
-            frozen_bytes: 0,
-            sealed: Vec::new(),
-            stats: Stats::default(),
-            replay: Replay::default(),
-            roots_t: [0.0; 5],
-            head: None,
-            cfg,
-        };
+        let mut s = Store::init(cfg, Backend::Flat(reader), bh, base.h.block_hash, base.h.state_root, top.acct, top.tries);
         let segs = wal::segments(&dir)?;
         let nseg = segs.len();
         let mut last_good = None;
@@ -589,7 +649,7 @@ impl Store {
                         s.frozen_bytes = std::mem::take(&mut s.live_bytes);
                         s.frozen = Some(frozen.clone());
                         fold_in = Some(FoldIn {
-                            base: s.base.cur.clone(),
+                            base: s.backend.flat().cur.clone(),
                             frozen,
                             acct: s.acct.clone(),
                             tries: s.tries.clone(),
@@ -871,6 +931,7 @@ impl Store {
         // at once, so it waits)
         self.sealed.push((self.height, w.bytes));
         let sealed = w.seal(&self.cfg.dir, self.height, self.cfg.archive)?;
+        if self.is_firewood() { self.seal_firewood(); }
         if self.cfg.archive {
             self.reap_index();
             let failed = self.archive_failed.clone();
@@ -909,12 +970,13 @@ impl Store {
 
     /// The fold's frontier while a fold runs (tests).
     pub fn frontier(&self) -> Option<Bound> {
-        self.base.share().map(|s| *s.bound())
+        self.flat_base()?;
+        self.backend.flat().share().map(|s| *s.bound())
     }
 
     /// The base reader and the frozen overlay (tests: reads on both sides of the frontier).
     pub fn reader(&self) -> (Reader, Option<Arc<Overlay>>) {
-        (self.base.clone(), self.frozen.clone())
+        (self.backend.flat().clone(), self.frozen.clone())
     }
 
     /// The overlays above `base()`, oldest first (frozen while a fold runs, then live): with
@@ -924,7 +986,7 @@ impl Store {
     }
 
     fn view(&self) -> View<'_> {
-        View { base: &self.base, layers: [self.frozen.as_deref(), Some(&self.live), None], tries: &self.tries, five_fields: self.cfg.five_fields }
+        View { base: self.backend.flat(), layers: [self.frozen.as_deref(), Some(&self.live), None], tries: &self.tries, five_fields: self.cfg.five_fields }
     }
 
     /// The persisted state, or the head layer when one is set (`set_head`).
@@ -965,6 +1027,9 @@ impl Store {
         let arch = self.cfg.archive;
         if arch && w.height >= wal.first + crate::archive::MAX_SECTION {
             return Err(Error::Invalid(format!("block {}: log section from {} would pass {} blocks", w.height, wal.first, crate::archive::MAX_SECTION)));
+        }
+        if self.is_firewood() {
+            return self.apply_firewood(w, raw);
         }
         let root = self.apply_inner(w, arch)?;
         self.head_time = self.next_time.take().filter(|x| x.0 == w.height).map(|x| x.1);
@@ -1074,12 +1139,12 @@ impl Store {
             }
             if olds && wipe {
                 // the storage a wipe drops (a second read, only on a wipe)
-                let v = View { base: &self.base, layers: [self.frozen.as_deref(), Some(&self.live), None], tries: no_tries(), five_fields: self.cfg.five_fields };
+                let v = View { base: self.backend.flat(), layers: [self.frozen.as_deref(), Some(&self.live), None], tries: no_tries(), five_fields: self.cfg.five_fields };
                 let gone = v.slots_range(&a.key, &[0; 32], None)?;
-                crate::archive::put_acct_old(&mut self.olds, a, &self.live, self.frozen.as_deref(), &self.base)?;
+                crate::archive::put_acct_old(&mut self.olds, a, &self.live, self.frozen.as_deref(), self.backend.flat())?;
                 crate::archive::put_wiped(&mut self.olds, &gone);
             } else if olds {
-                crate::archive::put_acct_old(&mut self.olds, a, &self.live, self.frozen.as_deref(), &self.base)?;
+                crate::archive::put_acct_old(&mut self.olds, a, &self.live, self.frozen.as_deref(), self.backend.flat())?;
                 crate::archive::put_wiped(&mut self.olds, &[]);
             }
             let mut vacant = false;
@@ -1150,7 +1215,7 @@ impl Store {
                         let old = match prev {
                             Some(x) => x,
                             None if e.wiped => [0; 32],
-                            None => crate::archive::below_slot(self.frozen.as_deref(), &self.base, &a.key, k)?,
+                            None => crate::archive::below_slot(self.frozen.as_deref(), self.backend.flat(), &a.key, k)?,
                         };
                         self.olds.extend_from_slice(&old);
                     }
@@ -1221,7 +1286,7 @@ impl Store {
         let t_sh;
         let nslots: usize = deep.iter().map(|x| x.2.len()).sum();
         let (deep_res, shallow_res) = {
-            let v = View { base: &self.base, layers: [self.frozen.as_deref(), Some(&self.live), None], tries: no_tries(), five_fields: self.cfg.five_fields };
+            let v = View { base: self.backend.flat(), layers: [self.frozen.as_deref(), Some(&self.live), None], tries: no_tries(), five_fields: self.cfg.five_fields };
             let small = crate::knob::on("seqsmall");
             let deep_one = |(k, t, slots): &mut (H256, Arc<CutTrie>, Vec<H256>)| {
                 let src = v.storage_source(k);
@@ -1326,7 +1391,7 @@ impl Store {
             }
         }
         let built: Vec<Result<(H256, CutTrie)>> = {
-            let v = View { base: &self.base, layers: [self.frozen.as_deref(), Some(&self.live), None], tries: no_tries(), five_fields: self.cfg.five_fields };
+            let v = View { base: self.backend.flat(), layers: [self.frozen.as_deref(), Some(&self.live), None], tries: no_tries(), five_fields: self.cfg.five_fields };
             todo.par_iter()
                 .map(|(k, d)| {
                     let src = v.storage_source(k);
@@ -1392,14 +1457,14 @@ impl Store {
 
     /// Asks for a fold: the overlay is frozen at the next epoch end and merged on a side thread.
     pub fn request_fold(&mut self) {
-        self.fold_req = true;
+        self.fold_req = !self.is_firewood();
     }
 
     /// The node's fold request with its trigger ("mem", "log", "daily", "every", "file"): one log line. No
     /// second request while one waits for the epoch end, a fold runs, or a folded base waits
     /// for its commit (returns false, no line).
     pub fn request_fold_by(&mut self, trigger: &str) -> bool {
-        if self.fold_req || self.fold.is_some() || self.pending.is_some() {
+        if self.is_firewood() || self.fold_req || self.fold.is_some() || self.pending.is_some() {
             return false;
         }
         self.fold_req = true;
@@ -1445,7 +1510,7 @@ impl Store {
         self.frozen_bytes = std::mem::take(&mut self.live_bytes);
         self.frozen = Some(frozen.clone());
         self.cut()?;
-        let old = self.base.cur.clone();
+        let old = self.backend.flat().cur.clone();
         let path = self.cfg.dir.join(base_name(f));
         let acap = old.h.n_accounts + frozen.accts.len() as u64;
         let nslots: u64 = frozen.accts.values().map(|x| x.slots.len() as u64).sum();
@@ -1454,7 +1519,8 @@ impl Store {
         // the cache moves with the frontier: a new page stays cached when its source was
         let w = Writer::create_fold(&path, acap, part.clone(), true)?;
         let share = Arc::new(Shared::new(part, Bound::NONE));
-        self.base.fold = Some(share.clone());
+        let Backend::Flat(reader) = &mut self.backend else { unreachable!() };
+        reader.fold = Some(share.clone());
         let inp = FoldIn {
             base: old,
             frozen,
@@ -1501,6 +1567,7 @@ impl Store {
     /// Between blocks: switches to a finished fold's base (wait = block until it finishes).
     /// Returns true when a switch happened.
     pub fn poll_fold(&mut self, wait: bool) -> Result<bool> {
+        if self.is_firewood() { return Ok(false); }
         crate::base::alog::poll(&self.cfg.dir);
         let done = self.fold.as_ref().is_some_and(|j| j.h.is_finished());
         if !(done || wait && self.fold.is_some()) {
@@ -1518,7 +1585,8 @@ impl Store {
         let t1 = std::time::Instant::now();
         // the old base (a 19 GB mapping on Fuji) and the frozen overlay are released on a
         // side thread: munmap and freeing millions of entries take seconds
-        let old = (std::mem::replace(&mut self.base, Reader::new(Arc::new(nb))), self.frozen.take());
+        let Backend::Flat(reader) = &mut self.backend else { unreachable!() };
+        let old = (std::mem::replace(reader, Reader::new(Arc::new(nb))), self.frozen.take());
         // only the live overlay (the blocks after the freeze) stays above the new base
         self.frozen_bytes = 0;
         std::thread::spawn(move || {
@@ -1554,6 +1622,9 @@ impl Store {
             }
         }
         self.settled = self.settled.max(h);
+        if self.is_firewood() {
+            return self.checkpoint_firewood();
+        }
         self.settled_at.fetch_max(self.durable_settled(), std::sync::atomic::Ordering::Release);
         self.commit_pending()
     }
@@ -1623,12 +1694,12 @@ impl Store {
     /// its code) and slot; pass 2, with the budget left, the whole slot range of every written
     /// contract, smallest first. At most `budget` bytes. Call before the first block.
     pub fn warm(&self, budget: u64) -> Result<Warm> {
-        if self.base.share().is_some() {
+        if self.is_firewood() || self.backend.flat().share().is_some() {
             // a resumed fold: the old base is partly punched; the new base fills as it runs
             return Ok(Warm::default());
         }
         let t = std::time::Instant::now();
-        let b = &*self.base.cur;
+        let b = &*self.backend.flat().cur;
         let mut w = Warm::default();
         let mut keys = Vec::new();
         let mut whole = Vec::new();
@@ -1667,7 +1738,7 @@ impl Store {
 
     /// Bytes of the base file in the page cache (one mincore over the mapping).
     pub fn base_resident_bytes(&self) -> u64 {
-        self.base.cur.resident(0, usize::MAX).iter().map(|&x| x as u64).sum::<u64>() * 4096
+        self.flat_base().map_or(0, |b| b.resident(0, usize::MAX).iter().map(|&x| x as u64).sum::<u64>() * 4096)
     }
 
     pub fn fold_running(&self) -> bool {
@@ -1697,11 +1768,15 @@ impl Store {
         // an index that failed (printed when it failed) is built again at the next start:
         // not an error of the close
         let _ = self.wait_index();
+        if let Backend::Firewood(fw) = self.backend {
+            fw.close()?;
+        }
         Ok(())
     }
 
     /// Times an account trie build at depth d (what an account re-cut does), checks its root.
     pub fn time_acct_build(&self, d: u8) -> Result<(f64, u64)> {
+        if self.is_firewood() { return Err(Error::Invalid("flat trie operation on Firewood".into())); }
         let t = std::time::Instant::now();
         let tr = CutTrie::build(&self.view(), d, &mut Hasher::default())?;
         let secs = t.elapsed().as_secs_f64();
@@ -1717,6 +1792,7 @@ impl Store {
 
     /// Full rehash of the current state from scratch (slow; for tests and audits).
     pub fn full_rehash(&self) -> Result<H256> {
+        if self.is_firewood() { return Err(Error::Invalid("flat trie operation on Firewood".into())); }
         let v = self.view();
         let accts = v.accts_range(&[0; 32], None)?;
         let mut keys = Vec::new();
@@ -1787,14 +1863,15 @@ impl Store {
         keccak256(&b)
     }
 
+    /// Flat stores only. Use `flat_base` for either backend.
     pub fn base(&self) -> &Base {
-        &self.base.cur
+        &self.backend.flat().cur
     }
 
     /// The base, shared (for a side thread's working set scan without the store lock; the
     /// holder of the last reference calls `Base::release_pages` before dropping it).
     pub fn base_arc(&self) -> Arc<Base> {
-        self.base.cur.clone()
+        self.backend.flat().cur.clone()
     }
 
     pub fn config(&self) -> &Config {

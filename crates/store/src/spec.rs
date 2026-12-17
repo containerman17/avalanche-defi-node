@@ -55,40 +55,47 @@ impl<'a> At<'a> {
         // with a layer, storage roots come from the overlays (a layer's updated trie is a
         // delta, not in `tries`): every storage update sets the overlay's sroot
         let tries = if self.spec.is_some() { no_tries() } else { &s.tries };
-        View { base: &s.base, layers: [s.frozen.as_deref(), Some(&s.live), self.spec.map(|x| &x.ov)], tries, five_fields: s.cfg.five_fields }
+        View { base: s.backend.flat(), layers: [s.frozen.as_deref(), Some(&s.live), self.spec.map(|x| &x.ov)], tries, five_fields: s.cfg.five_fields }
     }
     pub fn account(&self, addr: &Address) -> Result<Option<Account>> {
-        self.view().account(&keccak256(addr))
+        self.account_hashed(&keccak256(addr))
     }
     pub fn account_hashed(&self, k: &H256) -> Result<Option<Account>> {
+        if let Some(f) = self.s.wood() { return f.account(self.spec.and_then(|x| x.ov.accts.get(k)), k); }
         self.view().account(k)
     }
     pub fn storage(&self, addr: &Address, slot: &H256) -> Result<H256> {
-        self.view().slot(&keccak256(addr), &keccak256(slot))
+        self.storage_hashed(&keccak256(addr), &keccak256(slot))
     }
     pub fn storage_hashed(&self, a: &H256, s: &H256) -> Result<H256> {
+        if let Some(f) = self.s.wood() { return f.slot(self.spec.and_then(|x| x.ov.accts.get(a)), a, s); }
         self.view().slot(a, s)
     }
     pub fn code(&self, code_hash: &H256) -> Result<Option<Arc<[u8]>>> {
+        if let Some(f) = self.s.wood() { return f.code(self.spec.map(|x| &x.ov), code_hash); }
         self.view().code(code_hash)
     }
     pub fn storage_root_hashed(&self, a: &H256) -> Result<H256> {
+        if let Some(f) = self.s.wood() { return f.storage_root(self.spec.and_then(|x| x.ov.accts.get(a)), a); }
         let v = self.view();
         if v.account(a)?.is_none() {
             return Ok(EMPTY_ROOT);
         }
-        let r = self.s.base.account(a)?;
+        let r = self.s.backend.flat().account(a)?;
         Ok(v.storage_root(a, r.as_ref()))
     }
     /// Probing reads (no page fault; `crate::base::Probe`): None when the answer needs a
     /// page that is not in the page cache (named in p) or cannot be probed.
     pub fn account_probe(&self, addr: &Address, p: &mut crate::base::Probe) -> Option<Option<Account>> {
+        self.s.flat_base()?;
         self.view().account_probe(&keccak256(addr), p)
     }
     pub fn storage_probe(&self, addr: &Address, slot: &H256, p: &mut crate::base::Probe) -> Option<H256> {
+        self.s.flat_base()?;
         self.view().slot_probe(&keccak256(addr), &keccak256(slot), p)
     }
     pub fn code_probe(&self, code_hash: &H256, p: &mut crate::base::Probe) -> Option<Option<Arc<[u8]>>> {
+        self.s.flat_base()?;
         self.view().code_probe(code_hash, p)
     }
     /// The height these reads are at.
@@ -149,6 +156,11 @@ impl Store {
             if p.on != self.height {
                 return Err(Error::Invalid(format!("parent layer {} was built on store height {}, the store is at {}", p.height, p.on, self.height)));
             }
+        }
+        if let Some(fw) = self.wood() {
+            let mut ov = parent.map(|p| p.ov.clone()).unwrap_or_default();
+            let root = fw.speculate(&mut ov, w, roots)?;
+            return Ok(Spec { height: w.height, block_hash: w.block_hash, on: self.height, ov, root, rooted: roots, ..Default::default() });
         }
         for (h, c) in &w.codes {
             if keccak256(c) != *h {
@@ -214,7 +226,7 @@ impl Store {
             }
         }
         let (deep_res, shallow_res) = {
-            let v = View { base: &self.base, layers: [self.frozen.as_deref(), Some(&self.live), Some(&sp.ov)], tries: no_tries(), five_fields: self.cfg.five_fields };
+            let v = View { base: self.backend.flat(), layers: [self.frozen.as_deref(), Some(&self.live), Some(&sp.ov)], tries: no_tries(), five_fields: self.cfg.five_fields };
             let deep_res: Vec<Result<crate::node::Pos>> = deep
                 .par_iter_mut()
                 .map(|(k, d, slots)| {
@@ -258,7 +270,7 @@ impl Store {
         // account trie
         let mut acct = std::mem::take(&mut sp.acct);
         let root = {
-            let v = View { base: &self.base, layers: [self.frozen.as_deref(), Some(&self.live), Some(&sp.ov)], tries: no_tries(), five_fields: self.cfg.five_fields };
+            let v = View { base: self.backend.flat(), layers: [self.frozen.as_deref(), Some(&self.live), Some(&sp.ov)], tries: no_tries(), five_fields: self.cfg.five_fields };
             let mut o = Over { t: &self.acct, d: &mut acct };
             update_keys_in(&mut o, &v, &mut Hasher::default(), &acct_dirty, w.height)?;
             o.root_pos().root_hash()
