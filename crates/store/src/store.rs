@@ -1,5 +1,6 @@
 //! Current state in Firewood or a flat base. Both use the same recovery and archive records.
 
+mod scan;
 mod wood;
 
 use wood::{Seed, Wood};

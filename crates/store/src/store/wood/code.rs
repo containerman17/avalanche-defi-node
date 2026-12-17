@@ -119,6 +119,10 @@ impl Codes {
         Ok(())
     }
 
+    pub(super) fn hashes(&self) -> impl Iterator<Item = &H256> {
+        self.index.keys()
+    }
+
     pub(super) fn get(&self, hash: &H256) -> Result<Option<Arc<[u8]>>> {
         if *hash == EMPTY_CODE {
             return Ok(Some(Arc::from([])));

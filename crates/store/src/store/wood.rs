@@ -79,6 +79,8 @@ fn root(hash: Option<firewood::TrieHash>) -> Result<H256> {
     hash.map(Into::into).ok_or_else(|| Error::Corrupt("missing Ethereum trie root".into()))
 }
 
+type BlockLog<'a> = (&'a mut Wal, &'a [u8], Option<&'a mut Vec<u8>>);
+
 pub(crate) struct Wood {
     view: ArcDynDbView,
     db: Box<dyn DynDb>,
@@ -129,18 +131,34 @@ impl Wood {
         self.codes.get(h)
     }
 
+    pub(super) fn code_hashes(&self) -> impl Iterator<Item = &H256> {
+        self.codes.hashes()
+    }
+
+    pub(super) fn for_each_slot(&self, prefix: &[u8], mut visit: impl FnMut(&H256, &H256, &H256)) -> Result<()> {
+        let mut first = [0; 32];
+        first[..prefix.len()].copy_from_slice(prefix);
+        for kv in self.view.iter_option(Some(&first))? {
+            let (key, value) = kv.map_err(|e| Error::Corrupt(format!("Firewood storage scan: {e}")))?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            match key.len() {
+                32 => continue, // account
+                64 => visit(key[..32].try_into().unwrap(), key[32..].try_into().unwrap(), &decode_slot(&value)?),
+                _ => return corrupt("Firewood storage key length"),
+            }
+        }
+        Ok(())
+    }
+
     // A wipe must also archive every nonzero slot it removes.
     fn wiped(&self, a: &H256, e: &OvAcct) -> Result<Vec<(H256, H256)>> {
         let mut slots = BTreeMap::new();
         if !e.wiped {
-            for kv in self.view.iter_option(Some(&slot_key(a, &[0; 32])))? {
-                let (k, v) = kv.map_err(|e| Error::Corrupt(format!("Firewood storage scan: {e}")))?;
-                if !k.starts_with(a) {
-                    break;
-                }
-                let s: H256 = k[32..].try_into().map_err(|_| Error::Corrupt("Firewood slot key".into()))?;
-                slots.insert(s, decode_slot(&v)?);
-            }
+            self.for_each_slot(a, |_, k, v| {
+                slots.insert(*k, *v);
+            })?;
         }
         slots.extend(e.slots.iter().map(|(k, v)| (*k, *v)));
         Ok(slots.into_iter().filter(|(_, v)| *v != [0; 32]).collect())
@@ -240,7 +258,7 @@ impl Wood {
         root(proposal.root_hash())
     }
 
-    fn apply(&mut self, w: &BlockWrites, log: Option<(&mut Wal, &[u8], Option<&mut Vec<u8>>)>, expected: Option<H256>) -> Result<H256> {
+    fn apply(&mut self, w: &BlockWrites, log: Option<BlockLog<'_>>, expected: Option<H256>) -> Result<H256> {
         let mut log = log;
         let mut ov = Overlay::default();
         self.stage(&mut ov, w, log.as_mut().and_then(|(_, _, olds)| olds.as_deref_mut()))?;
@@ -300,7 +318,9 @@ impl Store {
         if base.height < seed.block.height || (base.height == seed.block.height && base != seed.block) {
             return corrupt("Firewood anchor differs from checkpoint");
         }
-        let manager = RevisionManagerConfig::builder().max_revisions(cfg.roots_kept.max(2)).build();
+        // Section retirement relies on at most one nontrivial revision still in flight.
+        let manager =
+            RevisionManagerConfig::builder().max_revisions(cfg.roots_kept.max(2)).max_persistence_gap(std::num::NonZeroU64::MIN).build();
         let db = firewood::open(files, Ethereum, DbConfig::builder().create_if_missing(false).manager(manager).build())?;
         let disk = root(db.root_hash())?;
         if anchor.is_none() && disk != seed.block.root {
@@ -409,7 +429,7 @@ impl Store {
         self.stats.blocks += 1;
         self.head_time = self.next_time.take().filter(|x| x.0 == w.height).map(|x| x.1);
         let cut = self.cfg.section_every;
-        if self.height % self.cfg.epoch == 0 && (count >= self.cfg.section_max || (cut != 0 && count >= cut)) {
+        if self.height.is_multiple_of(self.cfg.epoch) && (count >= self.cfg.section_max || (cut != 0 && count >= cut)) {
             self.cut()?;
         }
         self.checkpoint_firewood()?;

@@ -270,3 +270,69 @@ fn import_skipped_base_and_follow() -> Result<()> {
     }
     s.close()
 }
+
+#[test]
+fn final_scans_match_flat_base_plus_overlay() -> Result<()> {
+    let (_tmp, cfg) = fixture();
+    let mut fw = Store::open(cfg)?;
+    let mut model = Model::default();
+    let w = contract();
+    model.apply(&w);
+    fw.apply_block(&w)?;
+    let legacy = tempfile::tempdir()?;
+    let path = legacy.path().join("seed");
+    model.write_snapshot(&path, true, 2)?;
+    let cfg = Config::new(legacy.path().join("flat"));
+    crate::snapshot::import(&path, &cfg)?;
+    let mut flat = Store::open(cfg)?;
+    fn scan(s: &Store, m: &Model) -> Result<()> {
+        let mut slots = BTreeMap::new();
+        s.for_each_slot(&[], |a, k, v| {
+            assert!(slots.insert((*a, *k), *v).is_none());
+        })?;
+        let want = m.accts.iter().flat_map(|(a, (_, ss))| ss.iter().map(|(k, v)| ((*a, *k), *v))).collect::<BTreeMap<_, _>>();
+        assert_eq!(slots, want);
+        for (owner, (_, values)) in &m.accts {
+            let mut one = BTreeMap::new();
+            s.for_each_slot(owner, |a, k, v| {
+                assert_eq!(a, owner);
+                one.insert(*k, *v);
+            })?;
+            assert_eq!(&one, values);
+            let mut shard = BTreeMap::new();
+            s.for_each_slot(&owner[..1], |a, k, v| {
+                shard.insert((*a, *k), *v);
+            })?;
+            assert_eq!(shard, want.clone().into_iter().filter(|((a, _), _)| a[0] == owner[0]).collect());
+        }
+        let mut hashes = Vec::new();
+        s.for_each_code_hash(|h| hashes.push(*h))?;
+        hashes.sort();
+        assert_eq!(hashes, m.codes.keys().copied().collect::<Vec<_>>());
+        assert!(s.for_each_slot(&[0; 33], |_, _, _| unreachable!()).is_err());
+        Ok(())
+    }
+
+    let mut update = block(3, AcctChange::None, false, &[(1, 0), (2, 4), (3, 3)]);
+    let mut other = contract();
+    other.accounts[0].key = keccak256(b"another owner");
+    update.accounts.extend(other.accounts);
+    update.codes = other.codes;
+    let wiped = block(4, AcctChange::None, true, &[(22, 11)]);
+    let deleted = block(5, AcctChange::Delete, false, &[]);
+    for change in [update, wiped, deleted] {
+        for s in [&mut fw, &mut flat] {
+            let head = s.spec(None, &change)?;
+            s.set_head(Some(Arc::new(head)));
+            scan(s, &model)?;
+            s.set_head(None);
+            s.apply_block(&change)?;
+        }
+        model.apply(&change);
+        assert_eq!(fw.root(), flat.root());
+        scan(&fw, &model)?;
+        scan(&flat, &model)?;
+    }
+    fw.close()?;
+    flat.close()
+}
