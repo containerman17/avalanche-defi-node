@@ -17,10 +17,11 @@ pub(super) use checkpoint::Seed;
 use code::Codes;
 use firewood::api::{ArcDynDbView, DynDb, OwnedBatch};
 use firewood::db::{BatchOp, DbConfig};
-use firewood::manager::RevisionManagerConfig;
+use firewood::manager::{CacheReadStrategy, RevisionManagerConfig};
 use firewood_storage::NodeHashAlgorithm::Ethereum;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::Instant;
@@ -81,13 +82,18 @@ fn root(hash: Option<firewood::TrieHash>) -> Result<H256> {
 
 type BlockLog<'a> = (&'a mut Wal, &'a [u8], Option<&'a mut Vec<u8>>);
 
+// AvalancheGo v1.15.5 uses the C-Chain commit interval as the maximum disk lag.
+// Firewood wakes its writer halfway through the gap.
+const DISK_GAP: NonZeroU64 = NonZeroU64::new(4096).unwrap();
+const REVISIONS: usize = DISK_GAP.get() as usize + 1;
+
 pub(crate) struct Wood {
     view: ArcDynDbView,
     db: Box<dyn DynDb>,
     codes: Codes,
     seed: Block,
-    // The next nontrivial commit proves that the previous revision reached disk.
-    persisted: u64,
+    // Front is the oldest possible on-disk state. Equal-root commits consume no permits.
+    revisions: VecDeque<u64>,
     sealed: VecDeque<Block>,
     _lock: File,
 }
@@ -282,7 +288,10 @@ impl Wood {
         let previous = root(self.view.root_hash())?;
         proposal.commit()?;
         if previous != got {
-            self.persisted = w.height - 1;
+            if self.revisions.len() == REVISIONS {
+                self.revisions.pop_front();
+            }
+            self.revisions.push_back(w.height);
             self.view = self.db.revision(got.into())?;
         }
         Ok(got)
@@ -318,9 +327,12 @@ impl Store {
         if base.height < seed.block.height || (base.height == seed.block.height && base != seed.block) {
             return corrupt("Firewood anchor differs from checkpoint");
         }
-        // Section retirement relies on at most one nontrivial revision still in flight.
-        let manager =
-            RevisionManagerConfig::builder().max_revisions(cfg.roots_kept.max(2)).max_persistence_gap(std::num::NonZeroU64::MIN).build();
+        let manager = RevisionManagerConfig::builder()
+            .max_revisions(REVISIONS)
+            .max_persistence_gap(DISK_GAP)
+            .node_cache_memory_limit(NonZeroUsize::new(512 << 20).unwrap())
+            .cache_read_strategy(CacheReadStrategy::All)
+            .build();
         let db = firewood::open(files, Ethereum, DbConfig::builder().create_if_missing(false).manager(manager).build())?;
         let disk = root(db.root_hash())?;
         if anchor.is_none() && disk != seed.block.root {
@@ -337,8 +349,15 @@ impl Store {
         if anchor.is_none() {
             base.save(dir)?;
         }
-        let fw =
-            Wood { view: db.revision(disk.into())?, db, codes, seed: seed.block, persisted: base.height, sealed: VecDeque::new(), _lock: lock };
+        let fw = Wood {
+            view: db.revision(disk.into())?,
+            db,
+            codes,
+            seed: seed.block,
+            revisions: VecDeque::new(),
+            sealed: VecDeque::new(),
+            _lock: lock,
+        };
         let empty = super::CutTrie { depth: 0, pos: vec![crate::node::Pos::EMPTY], memo: Default::default() };
         let mut s = Store::init(cfg, Backend::Firewood(Box::new(fw)), base.height, base.hash, base.root, empty, Default::default());
         let t = Instant::now();
@@ -376,7 +395,7 @@ impl Store {
         let matched = matched.ok_or_else(|| Error::Corrupt(format!("Firewood root {} absent from anchor and WAL", hex(&disk))))?;
         let Backend::Firewood(fw) = &mut s.backend else { unreachable!() };
         fw.codes.recover(delta_len)?;
-        fw.persisted = matched;
+        fw.revisions.push_back(matched);
         fw.sealed = sealed;
         // Only replay the suffix after the newest occurrence of the on-disk root.
         if matched < s.height {
@@ -445,7 +464,7 @@ impl Store {
 
     pub(super) fn checkpoint_firewood(&mut self) -> Result<()> {
         let Backend::Firewood(fw) = &mut self.backend else { unreachable!() };
-        let safe = self.settled.min(fw.persisted);
+        let safe = self.settled.min(fw.revisions[0]);
         let Some(block) = fw.sealed.iter().rev().find(|b| b.height <= safe).copied() else { return Ok(()) };
         let dir = &self.cfg.dir;
         block.save(dir)?;

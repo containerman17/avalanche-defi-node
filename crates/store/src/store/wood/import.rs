@@ -139,8 +139,10 @@ impl Store {
         drop(out);
         println!("Verified {} bytecodes for height {}", hashes.len(), tip.height);
         let path = dir.join("firewood");
-        let config =
-            |create| DbConfig::builder().create_if_missing(create).manager(RevisionManagerConfig::builder().max_revisions(3).build()).build();
+        // A bulk revision contains a full batch of records. Keep only a few during import.
+        let config = |create| {
+            DbConfig::builder().create_if_missing(create).manager(RevisionManagerConfig::builder().max_revisions(3).build()).build()
+        };
         let db = firewood::open(&path, Ethereum, config(true))?;
         import(base, &hashes, &*db)?;
         drop(hashes);
@@ -151,7 +153,7 @@ impl Store {
                 view: db.revision(h.state_root.into())?,
                 db,
                 seed: tip,
-                persisted: h.height,
+                revisions: VecDeque::from([h.height]),
                 codes: Codes::open(dir, code_bytes, true)?,
                 sealed: VecDeque::new(),
                 _lock: lock.try_clone()?,

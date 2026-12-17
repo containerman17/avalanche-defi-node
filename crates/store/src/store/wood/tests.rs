@@ -77,8 +77,13 @@ fn forks_wipes_and_archive() -> Result<()> {
     let cleared = block(4, AcctChange::None, false, &[(1, 0)]);
     model.apply(&cleared);
     assert_eq!(s.apply_block_raw(&cleared, b"c")?, model.state_root(true));
-    assert_eq!(s.base_height(), 3);
+    assert_eq!(s.base_height(), 1);
     assert_eq!(s.storage_root_hashed(&key)?, EMPTY_ROOT);
+    s.close()?;
+    let mut s = Store::open(cfg.clone())?;
+    s.settle(3)?;
+    assert_eq!(s.base_height(), 3);
+    s.wait_index()?;
     s.close()?;
     let path = archive_dir.join(wal::seg_name(2));
     assert!(archive::index_sane(&path));
@@ -128,8 +133,10 @@ fn recover_one_revision_behind_and_torn_tail() -> Result<()> {
     s.settle(3)?;
     s.apply_block(&block(4, AcctChange::None, false, &[(1, 6)]))?;
     s.close()?;
-    assert!(!cfg.dir.join(wal::seg_name(2)).exists());
-    let s = Store::open(cfg)?;
+    assert!(cfg.dir.join(wal::seg_name(2)).exists());
+    let mut s = Store::open(cfg)?;
+    s.settle(3)?;
+    assert!(!s.cfg.dir.join(wal::seg_name(2)).exists());
     assert_eq!(s.replay.blocks, 0);
     assert_eq!(s.code(&w.codes[0].0)?.unwrap().as_ref(), w.codes[0].1);
     s.close()
@@ -198,6 +205,7 @@ fn refused_root_and_bytecode_recovery() -> Result<()> {
     s.close()?;
     let mut s = Store::open(cfg.clone())?;
     assert_eq!((s.height(), s.block_hash(), s.root()), (3, same.block_hash, want));
+    assert_eq!(s.wood().unwrap().revisions[0], 3);
     s.apply_block(&block(4, AcctChange::None, false, &[(1, 12)]))?;
     s.settle(3)?;
     s.close()?;
@@ -354,5 +362,34 @@ fn reopen_full_unsealed_section() -> Result<()> {
     assert_eq!(s.archive_failures(), 0);
     assert!(archive::index_sane(&cfg.dir.join(wal::seg_name(2))));
     assert_eq!(archive::Archive::at(&s)?.block_raw(3)?, b"3");
+    s.close()
+}
+
+#[test]
+fn retirement_counts_changed_roots_across_sections() -> Result<()> {
+    let (_tmp, mut cfg) = fixture();
+    cfg.section_max = 2;
+    cfg.roots_kept = 2;
+    let mut s = Store::open(cfg.clone())?;
+    s.apply_block(&contract())?;
+    s.apply_block(&block(3, AcctChange::None, false, &[(1, 9)]))?;
+    s.settle(3)?;
+    s.cfg.section_max = 10_000;
+    let mut n = 3;
+    for k in 0..DISK_GAP.get() {
+        n += 1;
+        if k % 5 == 0 {
+            s.apply_block(&block(n, AcctChange::None, false, &[]))?;
+            n += 1;
+        }
+        assert_eq!(s.base_height(), 1);
+        s.apply_block(&block(n, AcctChange::None, false, &[(1, (k % 2 + 1) as u8)]))?;
+    }
+    assert_eq!(s.base_height(), 3);
+    assert!(!cfg.dir.join(wal::seg_name(2)).exists());
+    let tip = s.root();
+    s.close()?;
+    let s = Store::open(cfg)?;
+    assert_eq!((s.height(), s.root(), s.replay.blocks), (n, tip, 0));
     s.close()
 }
