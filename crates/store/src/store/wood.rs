@@ -246,7 +246,7 @@ impl Wood {
         let got = root(proposal.root_hash())?;
         if let Some(want) = expected {
             if got != want {
-                return Err(Error::RootMismatch { what: format!("Firewood replay at {}", w.height), want, got });
+                return Err(Error::RootMismatch { what: format!("Firewood proposal at {}", w.height), want, got });
             }
         }
         self.codes.insert(&w.codes)?;
@@ -289,7 +289,7 @@ impl Store {
         }
         let lock = File::open(dir)?;
         lock.try_lock().map_err(|e| Error::Invalid(format!("lock Firewood directory: {e}")))?;
-        let anchor = Block::load(dir)?;
+        let anchor = Block::load(dir, seed.block.height)?;
         let segs = wal::segments(dir)?;
         if anchor.is_none() && !segs.is_empty() {
             return corrupt("Firewood WAL without a recovery anchor");
@@ -304,7 +304,14 @@ impl Store {
         if anchor.is_none() && disk != seed.block.root {
             return Err(Error::RootMismatch { what: "Firewood checkpoint".into(), want: seed.block.root, got: disk });
         }
-        let codes = Codes::open(dir, seed.code_bytes)?;
+        let codes = Codes::open(dir, seed.code_bytes, anchor.is_none())?;
+        if anchor.is_none() && codes.len > 0 {
+            return corrupt("Firewood code.delta without a recovery anchor");
+        }
+        if codes.len < base.delta_len {
+            return corrupt("code.delta shorter than recovery anchor");
+        }
+        let mut delta_len = base.delta_len;
         if anchor.is_none() {
             base.save(dir)?;
         }
@@ -329,6 +336,7 @@ impl Store {
                 if w.height != s.height + 1 {
                     return corrupt(format!("Firewood log block {} after {}", w.height, s.height));
                 }
+                s.wood().unwrap().codes.verify(&w.codes, &mut delta_len)?;
                 if r == disk {
                     matched = Some(w.height);
                 }
@@ -340,11 +348,12 @@ impl Store {
             if last {
                 last_good = Some((path, *first, end));
             } else {
-                sealed.push_back(Block { height: s.height, hash: s.block_hash, root: s.root() });
+                sealed.push_back(Block { height: s.height, hash: s.block_hash, root: s.root(), delta_len });
             }
         }
         let matched = matched.ok_or_else(|| Error::Corrupt(format!("Firewood root {} absent from anchor and WAL", hex(&disk))))?;
         let Backend::Firewood(fw) = &mut s.backend else { unreachable!() };
+        fw.codes.recover(delta_len)?;
         fw.persisted = matched;
         fw.sealed = sealed;
         // Only replay the suffix after the newest occurrence of the on-disk root.
@@ -383,14 +392,14 @@ impl Store {
         self.wood().is_some_and(|f| self.height == f.seed.height)
     }
 
-    pub(super) fn apply_firewood(&mut self, w: &BlockWrites, raw: &[u8]) -> Result<H256> {
+    pub(super) fn apply_firewood(&mut self, w: &BlockWrites, raw: &[u8], expected: Option<H256>) -> Result<H256> {
         if w.height != self.height + 1 {
             return Err(Error::Invalid(format!("block {} after {}", w.height, self.height)));
         }
         let Backend::Firewood(fw) = &mut self.backend else { unreachable!() };
         let wal = self.wal.as_mut().unwrap();
         self.olds.clear();
-        let root = fw.apply(w, Some((wal, raw, self.cfg.archive.then_some(&mut self.olds))), None)?;
+        let root = fw.apply(w, Some((wal, raw, self.cfg.archive.then_some(&mut self.olds))), expected)?;
         let count = w.height + 1 - wal.first;
         self.height = w.height;
         self.block_hash = w.block_hash;
@@ -406,9 +415,9 @@ impl Store {
     }
 
     pub(super) fn seal_firewood(&mut self) {
-        let end = Block { height: self.height, hash: self.block_hash, root: self.root() };
+        let root = self.root();
         if let Backend::Firewood(fw) = &mut self.backend {
-            fw.sealed.push_back(end);
+            fw.sealed.push_back(Block { height: self.height, hash: self.block_hash, root, delta_len: fw.codes.len });
         }
     }
 
@@ -421,22 +430,19 @@ impl Store {
         self.base_height = block.height;
         self.sealed.retain(|(h, _)| *h > block.height);
         fw.sealed.retain(|b| b.height > block.height);
-        // Finish indexing before moving. An archive failure must not stop execution.
-        let _ = self.wait_index();
-        let dir = &self.cfg.dir;
         if self.cfg.archive {
-            if let Some(ad) = &self.cfg.archive_dir {
-                super::move_sections(&self.archive_failed, dir, ad, block.height);
-            }
-            super::trim_sections(
-                &self.archive_failed,
-                dir,
-                self.cfg.archive_dir.as_deref(),
-                block.height,
-                self.head_time,
-                self.cfg.keep_s,
-                &self.cfg.time_of,
-            );
+            // Moves can cross filesystems. Wait for the side indexes off the execution thread.
+            let prior = std::mem::take(&mut self.index_jobs);
+            let (dir, adir, failed) = (dir.clone(), self.cfg.archive_dir.clone(), self.archive_failed.clone());
+            let (time, keep, clock) = (self.head_time, self.cfg.keep_s, self.cfg.time_of.clone());
+            self.index_jobs.push(std::thread::spawn(move || {
+                let indexed = Self::finish_index(prior);
+                if let Some(ad) = &adir {
+                    super::move_sections(&failed, &dir, ad, block.height);
+                }
+                super::trim_sections(&failed, &dir, adir.as_deref(), block.height, time, keep, &clock);
+                indexed
+            }));
         } else {
             for (first, path) in wal::segments(dir)? {
                 if first <= block.height && wal::first_is_v1(&path)? {

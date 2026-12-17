@@ -440,8 +440,7 @@ impl Config {
         Ok(wood)
     }
 
-    /// The config of an existing db (a MANIFEST is there): five_fields and network_id come
-    /// from its manifest base's header, so no snapshot file is needed to reopen it.
+    /// Reopen from the flat base header or Firewood checkpoint without a snapshot file.
     pub fn existing(dir: impl Into<PathBuf>) -> Result<Config> {
         let mut c = Config::new(dir);
         if Self::is_firewood_dir(&c.dir)? {
@@ -867,8 +866,12 @@ impl Store {
 
     /// Waits for the running side index builds (tests and tools); the first error.
     pub fn wait_index(&mut self) -> Result<()> {
+        Self::finish_index(std::mem::take(&mut self.index_jobs))
+    }
+
+    fn finish_index(jobs: Vec<JoinHandle<Result<()>>>) -> Result<()> {
         let mut r = Ok(());
-        for j in self.index_jobs.drain(..) {
+        for j in jobs {
             let x = j.join().map_err(|_| Error::Invalid("index thread panicked".into())).and_then(|x| x);
             if r.is_ok() {
                 r = x;
@@ -1021,6 +1024,12 @@ impl Store {
 
     /// `apply_block` with the raw block bytes, which archive mode keeps in the log record.
     pub fn apply_block_raw(&mut self, w: &BlockWrites, raw: &[u8]) -> Result<H256> {
+        self.apply_final(w, raw, None)
+    }
+
+    /// For a previously rooted layer, Firewood can check the proposal before any durable write.
+    /// A root mismatch is fatal on either backend. The flat trie mutates in place.
+    pub fn apply_final(&mut self, w: &BlockWrites, raw: &[u8], expected: Option<H256>) -> Result<H256> {
         let Some(wal) = self.wal.as_ref() else {
             return Err(Error::Invalid("store has no log".into()));
         };
@@ -1029,9 +1038,14 @@ impl Store {
             return Err(Error::Invalid(format!("block {}: log section from {} would pass {} blocks", w.height, wal.first, crate::archive::MAX_SECTION)));
         }
         if self.is_firewood() {
-            return self.apply_firewood(w, raw);
+            return self.apply_firewood(w, raw, expected);
         }
         let root = self.apply_inner(w, arch)?;
+        if let Some(want) = expected {
+            if root != want {
+                return Err(Error::RootMismatch { what: format!("layer at {}", w.height), want, got: root });
+            }
+        }
         self.head_time = self.next_time.take().filter(|x| x.0 == w.height).map(|x| x.1);
         let wal = self.wal.as_mut().unwrap();
         if arch {
@@ -1616,7 +1630,7 @@ impl Store {
     /// becomes the manifest's.
     pub fn settle(&mut self, h: u64) -> Result<()> {
         let h = h.min(self.height);
-        if h > self.settled {
+        if h > self.settled && !self.is_firewood() {
             if let Some(w) = self.wal.as_mut() {
                 w.request_sync(self.height)?;
             }

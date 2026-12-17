@@ -203,7 +203,7 @@ pub fn run(st: &RwLock<Store>, src: &Source, cfg: &Cfg, snap: Option<&SnapHeader
     let mut prev_hash = parent_hash;
     let mut rep = Report::default();
     let mut ring: VecDeque<std::sync::Arc<Touched>> = VecDeque::new();
-    let mut verified = start; // highest height whose root a header confirmed (or the start)
+    let mut verified = crate::db::initial_verified(&st.read().unwrap(), &prev, start)?;
     let mut start_checked = false;
     let mut waited = false;
     let mut n = start + 1;

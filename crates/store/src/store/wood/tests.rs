@@ -152,11 +152,57 @@ fn reject_foreign_seed_and_wrong_wal_root() -> Result<()> {
     assert_eq!(s.height(), 1);
     s.close()?;
     let mut wal = Wal::create(dir, 2)?;
-    wal.append(&[0xaa; 32], &contract())?;
+    wal.append(&[0xaa; 32], &block(2, AcctChange::None, false, &[]))?;
     wal.close()?;
     assert!(matches!(Store::open(cfg.clone()), Err(Error::RootMismatch { .. })));
     let db = firewood::open(dir.join("firewood"), Ethereum, DbConfig::builder().create_if_missing(false).build())?;
     assert_eq!(root(db.root_hash())?, EMPTY_ROOT);
     db.close()?;
+    Ok(())
+}
+
+#[test]
+fn refused_root_and_bytecode_recovery() -> Result<()> {
+    let (_tmp, cfg) = fixture();
+    let path = cfg.dir.join("code.delta");
+    let mut s = Store::open(cfg.clone())?;
+    let w = contract();
+    assert!(matches!(s.apply_final(&w, b"raw", Some([1; 32])), Err(Error::RootMismatch { .. })));
+    assert_eq!(s.height(), 1);
+    assert_eq!(s.root(), EMPTY_ROOT);
+    assert_eq!(s.wal.as_ref().unwrap().bytes, 0);
+    assert_eq!(fs::metadata(&path)?.len(), 0);
+    let want = s.spec(None, &w)?.root;
+    assert_eq!(s.apply_final(&w, b"raw", Some(want))?, want);
+    s.close()?;
+    let saved = fs::read(&path)?;
+    let extra = b"uncommitted contract";
+    let hash = keccak256(extra);
+    let mut f = fs::OpenOptions::new().append(true).open(&path)?;
+    code::write(&mut f, &hash, extra)?;
+    f.write_all(b"torn")?;
+    drop(f);
+    let s = Store::open(cfg.clone())?;
+    assert!(s.code(&hash)?.is_none());
+    assert_eq!(fs::read(&path)?, saved);
+    s.close()?;
+    fs::write(&path, [])?;
+    assert!(Store::open(cfg.clone()).is_err());
+    fs::remove_file(&path)?;
+    assert!(Store::open(cfg.clone()).is_err());
+    fs::write(&path, &saved)?;
+    let mut s = Store::open(cfg.clone())?;
+    let same = block(3, AcctChange::None, false, &[]);
+    assert_eq!(s.apply_block(&same)?, want);
+    s.settle(3)?;
+    s.close()?;
+    let mut s = Store::open(cfg.clone())?;
+    assert_eq!((s.height(), s.block_hash(), s.root()), (3, same.block_hash, want));
+    s.apply_block(&block(4, AcctChange::None, false, &[(1, 12)]))?;
+    s.settle(3)?;
+    s.close()?;
+    assert!(!cfg.dir.join(wal::seg_name(2)).exists());
+    fs::write(&path, [])?;
+    assert!(matches!(Store::open(cfg), Err(Error::Corrupt(msg)) if msg.contains("shorter")));
     Ok(())
 }

@@ -15,6 +15,7 @@ pub(super) struct Codes {
     seed: File,
     delta: File,
     index: HashMap<H256, (bool, u64, u32)>,
+    pub(super) len: u64,
 }
 
 pub(super) fn check(hash: &H256, code: &[u8]) -> Result<()> {
@@ -32,15 +33,23 @@ pub(super) fn write(out: &mut impl Write, hash: &H256, code: &[u8]) -> Result<()
 }
 
 impl Codes {
-    pub(super) fn open(dir: &Path, bytes: u64) -> Result<Self> {
+    pub(super) fn open(dir: &Path, bytes: u64, create: bool) -> Result<Self> {
         let seed = File::open(dir.join("code.bin"))?;
         if seed.metadata()?.len() != bytes {
             return corrupt("Firewood seed code.bin size");
         }
-        let delta = OpenOptions::new().create(true).append(true).read(true).open(dir.join("code.delta"))?;
-        let mut codes = Self { seed, delta, index: HashMap::new() };
+        let path = dir.join("code.delta");
+        if path.is_symlink() {
+            return corrupt("code.delta must be private");
+        }
+        let delta = OpenOptions::new().create(create).append(true).read(true).open(path)?;
+        if std::os::unix::fs::MetadataExt::nlink(&delta.metadata()?) != 1 {
+            return corrupt("code.delta must be private");
+        }
+        let mut codes = Self { seed, delta, index: HashMap::new(), len: 0 };
         codes.scan(true)?;
         codes.scan(false)?;
+        codes.len = codes.delta.metadata()?.len();
         Ok(codes)
     }
 
@@ -83,6 +92,33 @@ impl Codes {
         Ok(())
     }
 
+    pub(super) fn verify(&self, codes: &[(H256, Vec<u8>)], end: &mut u64) -> Result<()> {
+        for (hash, code) in codes {
+            check(hash, code)?;
+            let Some(&(seed, pos, n)) = self.index.get(hash) else {
+                return corrupt("WAL bytecode missing from code.delta");
+            };
+            if !seed {
+                *end = (*end).max(pos + u64::from(n));
+            }
+        }
+        Ok(())
+    }
+
+    // A crash between the code sync and WAL append must not hide new code from re-execution.
+    pub(super) fn recover(&mut self, end: u64) -> Result<()> {
+        if end > self.len {
+            return corrupt("code.delta shorter than recovery anchor");
+        }
+        if end < self.len {
+            self.index.retain(|_, (seed, pos, n)| *seed || *pos + u64::from(*n) <= end);
+            self.delta.set_len(end)?;
+            self.delta.sync_data()?;
+            self.len = end;
+        }
+        Ok(())
+    }
+
     pub(super) fn get(&self, hash: &H256) -> Result<Option<Arc<[u8]>>> {
         if *hash == EMPTY_CODE {
             return Ok(Some(Arc::from([])));
@@ -99,7 +135,7 @@ impl Codes {
         if codes.is_empty() {
             return Ok(());
         }
-        let mut pos = self.delta.metadata()?.len();
+        let mut pos = self.len;
         for (hash, code) in codes {
             if !self.index.contains_key(hash) {
                 write(&mut self.delta, hash, code)?;
@@ -107,7 +143,10 @@ impl Codes {
                 pos += 36 + code.len() as u64;
             }
         }
-        self.delta.sync_data()?;
+        if self.len != pos {
+            self.delta.sync_data()?;
+            self.len = pos;
+        }
         Ok(())
     }
 }

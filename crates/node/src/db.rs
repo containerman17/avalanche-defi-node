@@ -1,6 +1,5 @@
-//! Opening the node's db: an empty db is imported from the snapshot file first; an existing
-//! db (a MANIFEST is there) opens from its base + log alone and the snapshot is not read,
-//! so the snapshot file may be gone (the edges keep only its .sha256).
+//! Existing databases reopen from a Firewood checkpoint or flat MANIFEST and the recovery log.
+//! Only an empty directory imports a legacy snapshot file.
 
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
@@ -70,18 +69,36 @@ pub(crate) fn check_firewood(s: &Store, net: sae::net::Net, headers: &std::colle
     }
     let n = s.height();
     ensure!(s.config().network_id == net.config().network_id as u64, "Firewood checkpoint network differs from {}", net.name());
-    let mut parent = alloy_primitives::B256::from(s.block_hash());
+    let parent = alloy_primitives::B256::from(s.block_hash());
     ensure!(headers.get(&n).is_some_and(|h| h.number == n && h.hash() == parent), "Firewood block hash mismatch at {n}");
     if !s.firewood_checkpoint() {
         return Ok(true);
     }
+    settled_checkpoint(n, parent, s.root(), headers)
+}
+
+// A restart must still check delayed roots between the last settlement and the reopened head.
+pub(crate) fn initial_verified(s: &Store, head: &sae::header::CHeader, flat: u64) -> Result<u64> {
+    if !s.is_firewood() {
+        return Ok(flat);
+    }
+    let owner = sae::settle::root_owner(head);
+    if owner <= s.base_height() {
+        return Ok(s.base_height());
+    }
+    let ours = s.root_at(owner).with_context(|| format!("no Firewood root for settlement {owner} in {}", head.number))?;
+    ensure!(ours == head.root.0, "wrong state root after block {owner} (restart header {})", head.number);
+    Ok(owner)
+}
+
+fn settled_checkpoint(n: u64, mut parent: alloy_primitives::B256, root: store::H256, headers: &std::collections::BTreeMap<u64, sae::header::CHeader>) -> Result<bool> {
     for i in n + 1..=n + 64 {
         let Some(h) = headers.get(&i) else { return Ok(false) };
         ensure!(h.number == i && h.parent_hash == parent, "Firewood checkpoint: broken chain at block {i}");
         let owner = sae::settle::root_owner(h);
         ensure!(owner <= n, "no accepted header settles Firewood checkpoint {n} (skipped at {i})");
         if owner == n {
-            ensure!(h.root.0 == s.root(), "wrong state root after block {n} (Firewood checkpoint, header {i})");
+            ensure!(h.root.0 == root, "wrong state root after block {n} (Firewood checkpoint, header {i})");
             println!("FIREWOOD checkpoint {n} settled by {i} root {}", h.root);
             return Ok(true);
         }
@@ -134,6 +151,35 @@ mod tests {
 
     fn args(x: &[&str]) -> Vec<String> {
         x.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn checkpoint_requires_linked_exact_settlement() -> Result<()> {
+        use alloy_primitives::B256;
+        use sae::header::CHeader;
+        let parent = B256::from([1; 32]);
+        let root = [2; 32];
+        let mut a = CHeader {
+            number: 101, parent_hash: parent, settled_height: Some(98), settled_gas_unix: Some(1),
+            settled_gas_numerator: Some(0), settled_excess: Some(0), ..Default::default()
+        };
+        let mut headers = std::collections::BTreeMap::from([(101, a.clone())]);
+        assert!(!settled_checkpoint(100, parent, root, &headers)?);
+        a.parent_hash = a.hash();
+        a.number = 102;
+        a.root = root.into();
+        a.settled_height = Some(100);
+        headers.insert(102, a.clone());
+        assert!(settled_checkpoint(100, parent, root, &headers)?);
+        assert!(settled_checkpoint(100, parent, [0; 32], &headers).is_err());
+        a.settled_height = Some(101);
+        headers.insert(102, a.clone());
+        assert!(settled_checkpoint(100, parent, root, &headers).is_err());
+        a.parent_hash = parent;
+        a.settled_height = Some(100);
+        headers.insert(102, a);
+        assert!(settled_checkpoint(100, parent, root, &headers).is_err());
+        Ok(())
     }
 
     #[test]

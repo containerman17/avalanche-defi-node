@@ -369,7 +369,8 @@ fn run_layers_in<'a>(st: &'a RwLock<Store>, feed: &mut dyn Feed, cfg: &'a LCfg, 
         println!("SEED search block hashes: {got} of [{lo}, {start}] ({} wanted)", start - lo + 1);
     }
     let hashes = Hashes { known: std::cell::RefCell::new(known), fallback: Box::new(|n| Err(anyhow!("no hash of block {n}: below the stream window"))) };
-    let fin = Fin { height: start, hash: fin_hash, header: headers[&start].0.clone(), clock, verified: start.saturating_sub(1) };
+    let verified = crate::db::initial_verified(&st.read().unwrap(), &headers[&start].0, start.saturating_sub(1))?;
+    let fin = Fin { height: start, hash: fin_hash, header: headers[&start].0.clone(), clock, verified };
     let gas_log = std::fs::OpenOptions::new().create(true).append(true).open(&gas_path)?;
     let mut lp = Loop { st, cfg, snap, hook, hashes, codes: CodeCache::default(), gas_log, fold_file, fold_t: None, fin, layers: HashMap::new(), seq: 0, arrivals: BTreeMap::new(), finals: BTreeMap::new(), head: fin_hash, rep: LReport::default(), refused: None, unrooted: None, pf };
     lp.finals.insert(start, fin_hash);
@@ -751,8 +752,7 @@ impl Loop<'_, '_> {
         Ok(l)
     }
 
-    /// Writes one block to the store (settle of its header's owner first, then apply,
-    /// gas log, folds: the order of `run::run`). Returns the store's root.
+    /// Persist in the same order as `run::run`. Only accepted layers reach this point.
     fn persist(&mut self, l: &Layer) -> Result<[u8; 32]> {
         let n = l.b.height;
         store::base::alog::set(n, 3);
@@ -769,13 +769,11 @@ impl Loop<'_, '_> {
         // A process exit after WAL sync must leave enough gas history to restart.
         writeln!(self.gas_log, "{n} {}", l.gas)?;
         store.set_block_time(n, l.b.block.header.time);
-        // archive mode keeps the raw block bytes in the log record
-        let root = if store.archive() { store.apply_block_raw(&l.w, &l.b.raw)? } else { store.apply_block(&l.w)? };
+        let root = match store.apply_final(&l.w, &l.b.raw, l.spec.as_ref().map(|_| l.root)) {
+            Err(e @ store::Error::RootMismatch { .. }) => bail!("wrong state root after block {n} {}: {e}", l.b.hash),
+            r => r?,
+        };
         self.rep.store_ms.push(t.elapsed().as_secs_f64() * 1e3);
-        if l.spec.is_some() && root != l.root {
-            eprintln!("LAYER ROOT MISMATCH at block {n} {}: layer {} store {}", l.b.hash, hex(&l.root), hex(&root));
-            bail!("wrong state root after block {n}: the layer root differs from the persisted one: hard stop");
-        }
         if self.cfg.fold_every > 0 && n % self.cfg.fold_every == 0 {
             store.request_fold_by("every");
         }
