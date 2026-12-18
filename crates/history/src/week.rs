@@ -53,8 +53,13 @@ fn open_store(path: &Path, create: bool) -> Result<(Database, Keyspace)> {
     if !create {
         ensure!(path.join("version").is_file(), "missing database in {}", path.display());
     }
-    let db =
-        Database::builder(path).cache_size(8 * 1024 * 1024).worker_threads(1).journal_compression(CompressionType::Lz4).open()?;
+    // Fjall reserves one worker for flushes only with a pool of at least two.
+    // A single compactor can block on its own full rotation queue during backfill.
+    let db = Database::builder(path)
+        .cache_size(8 * 1024 * 1024)
+        .worker_threads(2)
+        .journal_compression(CompressionType::Lz4)
+        .open()?;
     ensure!(create || db.keyspace_exists(TABLE), "missing or incompatible archive keyspace");
     let table = db.keyspace(TABLE, || {
         // Each open week can hold on to the previous memtable as well.
