@@ -60,7 +60,7 @@ fn disc_answer(height: u64, new_id: bool, named_h: Option<u64>, accepted_height:
 }
 /// The fetched containers of a C backfill, in walk order (tip first), as dump
 /// records `[u64 LE height][u32 LE len][container]` (`block::Dump`); deleted
-/// once the engine started, a leftover of a crash at the next start.
+/// after a successful round. Resume only on the freshly polled accepted chain.
 pub const BACKFILL_FILE: &str = "backfill.tmp";
 /// Backfill blocks sent to the layers and not yet answered (the bound on what
 /// the stream holds; the layers answer every block).
@@ -141,7 +141,6 @@ impl CB {
     }
 }
 
-/// Parses a C-Chain proposervm block and decodes its inner block.
 /// A backfill on disk: the records of [`BACKFILL_FILE`] by walk position
 /// (0 is the tip), (file offset, receive ns).
 struct Fetched {
@@ -150,28 +149,58 @@ struct Fetched {
 }
 
 impl Fetched {
-    fn read(&self, i: usize) -> Result<CB> {
+    // A restart may append newer blocks before extending the unfinished walk.
+    // The index only locates candidates. Their hashes are checked in fetch_back.
+    fn resume(file: &mut std::fs::File, from: u64, top: u64) -> Result<Vec<(u64, u64)>> {
+        use std::io::{BufReader, Read, Seek, SeekFrom};
+        let size = file.metadata()?.len();
+        let mut r = BufReader::with_capacity(1 << 20, &*file);
+        let mut off = 0;
+        let mut saved = Vec::new();
+        while size - off >= 12 {
+            let mut hd = [0u8; 12];
+            r.read_exact(&mut hd)?;
+            let height = u64::from_le_bytes(hd[..8].try_into().unwrap());
+            let len = u32::from_le_bytes(hd[8..].try_into().unwrap()) as u64;
+            if size - off - 12 < len { break }
+            ensure!(len > 0 && len <= avanet::proto::MAX_MESSAGE_SIZE as u64, "bad backfill record at {off}");
+            if (from..=top).contains(&height) {
+                saved.push((height, off));
+            }
+            r.seek_relative(len as i64)?;
+            off += 12 + len;
+        }
+        drop(r);
+        if off < size { file.set_len(off)?; }
+        file.seek(SeekFrom::Start(off))?;
+        saved.sort_unstable();
+        Ok(saved)
+    }
+
+    fn record(file: &std::fs::File, off: u64) -> Result<(u64, Vec<u8>)> {
         use std::os::unix::fs::FileExt;
-        let (off, recv_ns) = self.idx[i];
         let mut hd = [0u8; 12];
-        self.file.read_exact_at(&mut hd, off)?;
-        let mut raw = vec![0u8; u32::from_le_bytes(hd[8..].try_into().unwrap()) as usize];
-        self.file.read_exact_at(&mut raw, off + 12)?;
+        file.read_exact_at(&mut hd, off)?;
+        let len = u32::from_le_bytes(hd[8..].try_into().unwrap()) as usize;
+        ensure!(len > 0 && len <= avanet::proto::MAX_MESSAGE_SIZE, "bad backfill record at {off}");
+        let mut raw = vec![0u8; len];
+        file.read_exact_at(&mut raw, off + 12)?;
+        Ok((u64::from_le_bytes(hd[..8].try_into().unwrap()), raw))
+    }
+
+    fn read(&self, i: usize) -> Result<CB> {
+        let (off, recv_ns) = self.idx[i];
+        let (h, raw) = Self::record(&self.file, off)?;
         let b = parse_c(raw, recv_ns, 0).map_err(|e| anyhow!("backfill file: record {i}: {e}"))?;
-        ensure!(b.height == u64::from_le_bytes(hd[..8].try_into().unwrap()), "backfill file: record {i} height {}", b.height);
+        ensure!(b.height == h, "backfill file: record {i} height {}", b.height);
         Ok(b)
     }
 
     /// (height, pvm id) of record `i`, without the C decode.
     fn id(&self, i: usize) -> Result<(u64, Id)> {
-        use std::os::unix::fs::FileExt;
-        let (off, _) = self.idx[i];
-        let mut hd = [0u8; 12];
-        self.file.read_exact_at(&mut hd, off)?;
-        let mut raw = vec![0u8; u32::from_le_bytes(hd[8..].try_into().unwrap()) as usize];
-        self.file.read_exact_at(&mut raw, off + 12)?;
+        let (h, raw) = Self::record(&self.file, self.idx[i].0)?;
         let e = pvm::parse(&raw).ok_or_else(|| anyhow!("backfill file: record {i} is no proposervm block"))?;
-        Ok((u64::from_le_bytes(hd[..8].try_into().unwrap()), Id(e.id)))
+        Ok((h, Id(e.id)))
     }
 }
 
@@ -801,8 +830,6 @@ pub struct Follower {
 impl Follower {
     pub fn new(mut o: Opts, net: Arc<dyn Wire>, rx: Receiver<NEv>, out: Sender<BEv>, vrx: Receiver<(B256, Result<(), String>)>, cmd: Receiver<Cmd>, shared: Arc<Shared>) -> Result<Follower> {
         std::fs::create_dir_all(&o.dir)?;
-        // a backfill cut short starts again from the store height
-        let _ = std::fs::remove_file(o.dir.join(BACKFILL_FILE));
         *shared.net.lock().unwrap() = Some(net.clone());
         let network = Network::of_chain(&o.chain).ok_or_else(|| anyhow!("unknown C-Chain ID {}", o.chain))?;
         let dir = o.dir.join("pchain");
@@ -1534,6 +1561,19 @@ impl Follower {
         None
     }
 
+    // A large replay can run for hours without a single verification timeout.
+    fn drain_bootstrap(&mut self) -> Result<()> {
+        while let Ok(ev) = self.rx.try_recv() {
+            ensure!(!self.shared.stopping(), "follower stopped");
+            match ev {
+                NEv::Chits { chain, .. } | NEv::Put { chain, .. } | NEv::Failed { chain, .. } if chain == self.o.chain => {}
+                e => self.on_net(e),
+            }
+        }
+        self.flush_logs();
+        Ok(())
+    }
+
     /// StartupTracker (chains/manager.go:1342, tracker/startup.go): the
     /// bootstrap starts once beacons with (3 * weight + 3) / 4 are connected.
     fn wait_startup(&mut self, beacons: &[(NodeId, u64)], what: &str) {
@@ -1656,18 +1696,11 @@ impl Follower {
             let mut base_opt = false;
             'walk: loop {
                 ensure!(!self.shared.stopping(), "follower stopped");
-                let got = self.ancestors(P_CHAIN, want);
-                if got.is_empty() {
-                    fails += 1;
-                    if fails % 10 == 0 {
-                        println!("BOOT P: {fails} failed GetAncestors for {}", short(&want));
-                    }
-                    if fails >= 100 {
-                        bail!("P bootstrap: 100 failed GetAncestors for {}", short(&want));
-                    }
-                    continue;
+                if fails >= 100 {
+                    bail!("P bootstrap: 100 failed GetAncestors in a row for {}", short(&want));
                 }
-                let mut first = true;
+                let got = self.ancestors(P_CHAIN, want);
+                fails += 1;
                 for (raw, _) in got {
                     let Ok(b) = parse_p(raw, None) else { break };
                     if base_opt {
@@ -1680,12 +1713,9 @@ impl Follower {
                         break 'walk;
                     }
                     if b.id != want {
-                        if first {
-                            fails += 1; // the requested block must come first (bootstrapper.go:526)
-                        }
                         break;
                     }
-                    first = false;
+                    fails = 0;
                     want = b.parent;
                     if b.height <= base {
                         if b.height == base {
@@ -1698,7 +1728,6 @@ impl Follower {
                             base_opt = b.option;
                             self.p.blocks.insert(b.id, b);
                             if base_opt {
-                                first = false;
                                 continue;
                             }
                         }
@@ -1718,6 +1747,7 @@ impl Follower {
         let mut n = 0;
         let mut prev: Option<(u64, u64, Option<(u64, u64, i64)>)> = self.p.blocks.get(&self.p.last_acc.0).map(|b| (b.ts, b.ph, b.epoch));
         for (h, mut b) in tree {
+            if n % 1024 == 0 { self.drain_bootstrap()?; }
             ensure!(!self.shared.stopping(), "follower stopped");
             if h != self.env.pc.height() + 1 {
                 bail!("P bootstrap: gap at {} (have {h})", self.env.pc.height() + 1);
@@ -1800,6 +1830,8 @@ impl Follower {
             if !restart {
                 return Ok(blocks);
             }
+            drop(blocks);
+            std::fs::remove_file(self.o.dir.join(BACKFILL_FILE))?;
         }
     }
 
@@ -1872,10 +1904,12 @@ impl Follower {
     fn fetch_back(&mut self, top: Id, top_h: u64, from: u64, hint: NodeId) -> Result<Fetched> {
         use std::io::Write;
         let path = self.o.dir.join(BACKFILL_FILE);
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+        let mut saved = Fetched::resume(&mut file, from, top_h)?;
+        let mut pos = file.metadata()?.len();
         let mut w = std::io::BufWriter::with_capacity(1 << 20, &file);
         let mut idx: Vec<(u64, u64)> = vec![];
-        let mut pos = 0u64;
+        let mut reused = 0;
         // the lowest block so far: (height, inner parent hash)
         let mut low: Option<(u64, B256)> = None;
         let mut want = top;
@@ -1884,34 +1918,45 @@ impl Follower {
         let t0 = Instant::now();
         while low.map_or(true, |l| l.0 > from) {
             ensure!(!self.shared.stopping(), "follower stopped");
-            if fails >= 6 {
-                bail!("backfill: 6 failed GetAncestors in a row at {}", short(&want));
+            if fails >= 100 {
+                bail!("backfill: 100 failed GetAncestors in a row at {}", short(&want));
             }
-            if !self.env.up.contains(&peer) || fails > 0 {
-                let mut v: Vec<(NodeId, u64)> = self.env.vals().into_iter().filter(|x| self.env.up.contains(&x.0)).collect();
-                v.sort_by(|a, b| b.1.cmp(&a.1));
-                if v.is_empty() {
-                    bail!("backfill: no connected validator");
+            let next = low.map_or(top_h, |(h, _)| h - 1);
+            let (blocks, recv_ns, cached) = if saved.last().is_some_and(|&(h, _)| h == next) {
+                let (_, off) = saved.pop().unwrap();
+                let (height, raw) = Fetched::record(&file, off)?;
+                ensure!(height == next, "backfill cache changed at {next}");
+                (vec![raw], buddy::clock::wall_ns(), Some(off))
+            } else {
+                if !self.env.up.contains(&peer) || fails > 0 {
+                    // A connected validator may only have recent wrappers.
+                    let mut v = self.up_vals();
+                    ensure!(!v.is_empty(), "backfill: no connected validator");
+                    v.sort_by_key(|p| self.net.rtt(p).unwrap_or(u64::MAX));
+                    let n = if fails < 10 { v.len().min(24) } else { v.len() };
+                    peer = v[self.env.rng.below(n as u64) as usize];
                 }
-                peer = v[(self.env.rng.below(v.len().min(10) as u64)) as usize].0;
-            }
-            let r = self.next_bf_req();
-            if self.net.get_ancestors(peer, self.o.chain, r, Duration::from_secs(5), want) == 0 {
-                fails += 1;
-                continue;
-            }
-            let got = self.wait_for(Duration::from_secs(6), |_, ev| match ev {
-                NEv::Ancestors { chain, req_id, blocks, recv_ns, .. } if *chain != P_CHAIN && *req_id == r => Some(Some((blocks.clone(), *recv_ns))),
-                NEv::Failed { chain, req_id, .. } if *chain != P_CHAIN && *req_id == r => Some(None),
-                _ => None,
-            });
-            let Some(Some((blocks, recv_ns))) = got else {
-                fails += 1;
-                continue;
+                let r = self.next_bf_req();
+                if self.net.get_ancestors(peer, self.o.chain, r, Duration::from_secs(5), want) == 0 {
+                    fails += 1;
+                    continue;
+                }
+                let requested = self.o.chain;
+                let got = self.wait_for(Duration::from_secs(6), |_, ev| match ev {
+                    NEv::Ancestors { from, chain, req_id, blocks, recv_ns, .. } if *from == peer && *chain == requested && *req_id == r => Some(Some((blocks.clone(), *recv_ns))),
+                    NEv::Failed { from, chain, req_id } if *from == peer && *chain == requested && *req_id == r => Some(None),
+                    _ => None,
+                });
+                let Some(Some((blocks, recv_ns))) = got else {
+                    fails += 1;
+                    continue;
+                };
+                (blocks, recv_ns, None)
             };
             let mut progressed = false;
             for raw in blocks {
-                let b = match parse_c(raw, recv_ns, 0) {
+                // Sender recovery happens once, in forward execution.
+                let b = match parse_c(raw, recv_ns, u64::MAX) {
                     Ok(b) => b,
                     Err(e) => bail!("backfill: block below {} does not parse: {e}", short(&want)),
                 };
@@ -1929,13 +1974,22 @@ impl Follower {
                 want = b.parent;
                 let h = b.height;
                 low = Some((h, b.eth_parent));
-                w.write_all(&h.to_le_bytes())?;
-                w.write_all(&(b.raw.len() as u32).to_le_bytes())?;
-                w.write_all(&b.raw)?;
-                idx.push((pos, recv_ns));
-                pos += 12 + b.raw.len() as u64;
+                if let Some(off) = cached {
+                    idx.push((off, recv_ns));
+                    reused += 1;
+                } else {
+                    w.write_all(&h.to_le_bytes())?;
+                    w.write_all(&(b.raw.len() as u32).to_le_bytes())?;
+                    w.write_all(&b.raw)?;
+                    idx.push((pos, recv_ns));
+                    pos += 12 + b.raw.len() as u64;
+                }
                 progressed = true;
-                if h <= from {
+                if idx.len() % 100_000 == 0 {
+                    self.drain_bootstrap()?;
+                    println!("BACKFILL height {h}, {} fetched, {reused} reused", idx.len() - reused);
+                }
+                if h <= from || saved.last().is_some_and(|&(n, _)| h - 1 == n) {
                     break;
                 }
             }
@@ -1949,7 +2003,7 @@ impl Follower {
         drop(w);
         let n = idx.len();
         let secs = t0.elapsed().as_secs_f64();
-        println!("BACKFILL fetched {n} blocks {}..{top_h} in {secs:.2} s ({:.0} blocks/s, {} MB to {BACKFILL_FILE})", low.map_or(0, |l| l.0), n as f64 / secs.max(1e-9), pos >> 20);
+        println!("BACKFILL fetched {n} blocks {}..{top_h}, {reused} reused in {secs:.2} s ({:.0} blocks/s, {} MB to {BACKFILL_FILE})", low.map_or(0, |l| l.0), n as f64 / secs.max(1e-9), pos >> 20);
         Ok(Fetched { file, idx })
     }
 
@@ -1963,6 +2017,7 @@ impl Follower {
         let mut previous = None;
         for i in (0..blocks.idx.len()).rev() {
             ensure!(!self.shared.stopping(), "follower stopped");
+            if i % 1024 == 0 { self.drain_bootstrap()?; }
             let mut b = blocks.read(i)?;
             let parent = previous.replace((b.ph, b.ts));
             b.st = St::Accepted;
@@ -2022,14 +2077,7 @@ impl Follower {
                 if t.elapsed() > Duration::from_secs(1800) {
                     bail!("layers did not finish the backfill in 30 min");
                 }
-                while let Ok(ev) = self.rx.try_recv() {
-                    ensure!(!self.shared.stopping(), "follower stopped");
-                    match ev {
-                        NEv::Chits { chain, .. } | NEv::Put { chain, .. } | NEv::Failed { chain, .. } if chain == self.o.chain => {}
-                        e => self.on_net(e),
-                    }
-                }
-                self.flush_logs();
+                self.drain_bootstrap()?;
             }
             Err(_) => bail!("layers ended"),
         }
@@ -2196,6 +2244,40 @@ mod tests {
             dq_log: false, p_snapshot: Some(seed), sched: None, name_accepted: true,
             p_beacons: Some(vec![NodeId([3; 20])]),
         }
+    }
+
+    #[test]
+    fn backfill_rechecks_saved_records_and_discards_a_torn_tail() {
+        use std::sync::mpsc::channel;
+        let dir = std::env::temp_dir().join(format!("follower-resume-{}", std::process::id()));
+        let mut f = Follower::new(scripted_opts(dir.clone()), Arc::new(NoWire), channel().1, channel().0, channel().1, channel().1, Arc::default()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../sae/testdata/fuji_3ad7a8e.json")).unwrap();
+        let mut h = sae::header::CHeader::from_json(&v).unwrap();
+        let base = h.number;
+        let mut data = Vec::new();
+        let mut parent = Id([7; 32]);
+        for _ in 0..2 {
+            let mut raw = wrap_ph(1000, 100, &sae::header::encode_block(&h, &[], 0, &[]));
+            raw[6..38].copy_from_slice(&parent.0);
+            parent = Id(pvm::parse(&raw).unwrap().id);
+            data.extend(h.number.to_le_bytes());
+            data.extend((raw.len() as u32).to_le_bytes());
+            data.extend(raw);
+            h.parent_hash = h.hash();
+            h.number += 1;
+        }
+        let complete = data.len();
+        data.extend([4u8; 15]);
+        let path = dir.join(BACKFILL_FILE);
+        std::fs::write(&path, data).unwrap();
+        let hint = NodeId([0; 20]);
+        let blocks = f.fetch_back(parent, base + 1, base, hint).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len() as usize, complete);
+        assert_eq!(blocks.read(0).unwrap().id, parent);
+        assert_eq!(blocks.read(1).unwrap().height, base);
+        assert!(f.fetch_back(Id([0; 32]), base + 1, base, hint).is_err());
+        f.shared.stop();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
