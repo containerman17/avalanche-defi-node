@@ -1,6 +1,7 @@
 use super::*;
 use fjall::{
-    config::CompressionPolicy, CompressionType, Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode, Slice,
+    config::{CompressionPolicy, PartitioningPolicy},
+    CompressionType, Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode, Slice,
 };
 use serde::de::DeserializeOwned;
 use std::collections::HashSet;
@@ -65,6 +66,9 @@ fn open_store(path: &Path, create: bool) -> Result<(Database, Keyspace)> {
         // Each open week can hold on to the previous memtable as well.
         KeyspaceCreateOptions::default()
             .max_memtable_size(8 * 1024 * 1024)
+            // Full table filters and indexes can exceed the per-shard block cache.
+            .filter_block_partitioning_policy(PartitioningPolicy::all(true))
+            .index_block_partitioning_policy(PartitioningPolicy::all(true))
             .data_block_compression_policy(CompressionPolicy::all(CompressionType::Lz4))
             .index_block_compression_policy(CompressionPolicy::all(CompressionType::Lz4))
     })?;
