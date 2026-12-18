@@ -55,6 +55,31 @@ Events share a prefix of height, inner block hash, inner parent hash, proposer w
 
 Only finalized heights can be queried. Apply contiguous speculative overlays locally. Preference, acceptance and later SAE settlement are separate. An overlay alone conveys no consensus decision.
 
+## HTTP JSON-RPC
+
+HTTP is off by default. Add `--rpc 127.0.0.1:9650` for a trusted local endpoint. HTTP and socket clients can use the same process. Outside clients need their own access control. POST a JSON-RPC 2.0 request or batch to `/` or `/ext/bc/C/rpc`. Use positional parameters and Content-Length. The server accepts request bodies up to 2 MiB and closes the connection after the response.
+
+| Data | Methods |
+|---|---|
+| Node and state | `web3_clientVersion`, `net_version`, `eth_chainId`, `eth_blockNumber`, `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` |
+| Connected sender | `eth_sendRawTransaction` makes one attempt to the next proposer |
+| Archived blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash` |
+| Archived transactions | `eth_getTransactionByHash`, `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionByBlockHashAndIndex`, `eth_getTransactionReceipt`, `eth_getBlockReceipts`, `eth_getLogs` |
+| Archived execution | `eth_call`, `eth_estimateGas`, `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash` |
+
+Latest, safe and finalized refer to the local finalized height. An archive RPC tip advances once that block is readable in the archive. During catch-up it can be behind the network. Pending state is unavailable. With `--archive`, `adn_getArchiveRange` returns `firstState`, `firstBlock` and `latest` in hex. The predecessor state is available for replay. A missing block or transaction returns null, and an unavailable state or incomplete log range returns an error.
+
+The canonical header can settle earlier executions. Use `executionBaseFeePerGas`, `executionGasUsed` (including atomic operations) and `executionStateRoot` for the block's own execution. `adn_getProposerContext` takes a block number or tag and returns its signed wrapper, proposer and slot, parent timing, P heights and validator weights. Node IDs are hex bytes.
+
+A sequential indexer can read `adn_getArchiveRange`, then request each block with receipts and traces. Use `callTracer` for full blocks. For example, after exporting `HEIGHT` as a retained hex height, run
+
+```sh
+curl -sS http://127.0.0.1:9650/ext/bc/C/rpc -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"debug_traceBlockByNumber","params":["'"$HEIGHT"'",{"tracer":"callTracer"}]}'
+```
+
+Traces are computed on demand from parent state. Replay checks gas and receipts before returning results. Transaction tracing replays the containing block. The server also supports `prestateTracer`, `noopTracer` and step logging up to 250,000 gas per call or block. Step logging excludes memory and return-data snapshots. A transaction trace uses the budget of the whole block. Request smaller ranges if a log query exceeds the result limit. Historical proofs and client-supplied tracers are unsupported.
+
 ## Storage
 
 The writer publishes the view and notifies clients before syncing history, new code and restart metadata, then commits Firewood. The fork retains 4,097 revisions and wakes its persistence worker at about 2,048 state changes. A repeated root may not advance that counter. Pruned nodes retain no on-disk diffs. Keep the complete state directory across restarts.

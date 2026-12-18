@@ -20,6 +20,8 @@ required-features = ["dense-snapshots"]
 dense-snapshots = ["store/dense-snapshots"]
 
 [dependencies]
+httparse = "1"
+alloy-rpc-types-trace = "2"
 history = { package = "adn-history", path = "crates/history" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

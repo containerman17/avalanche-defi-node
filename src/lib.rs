@@ -13,6 +13,7 @@ pub use snowman;
 pub use store;
 
 pub use history;
+pub mod rpc;
 pub mod server;
 pub mod snapshot;
 pub mod wire;

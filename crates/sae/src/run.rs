@@ -32,14 +32,19 @@ pub fn execute<B: Base>(net: Net, blk: &CBlock, base_fee: u64, parent_time: u64,
 
 /// `execute`, with `keep_reads`: every tx result lists the storage slots it loaded.
 pub fn execute_with<B: Base>(net: Net, blk: &CBlock, base_fee: u64, parent_time: u64, base: B, keep_reads: bool) -> Result<Outcome<B>> {
-    run(net, blk, base_fee, parent_time, base, keep_reads, false)
+    run(net, blk, base_fee, parent_time, base, keep_reads, false, None)
 }
 
 /// `execute`, with the writes cut into change sets (`Outcome::db.sets`): set 0 = the
 /// block-level writes before the txs (precompile activations, state upgrades), set 1 + i =
 /// tx i, the last set = the end-of-block atomic ops.
 pub fn execute_recorded<B: Base>(net: Net, blk: &CBlock, base_fee: u64, parent_time: u64, base: B) -> Result<Outcome<B>> {
-    run(net, blk, base_fee, parent_time, base, false, true)
+    run(net, blk, base_fee, parent_time, base, false, true, None)
+}
+
+/// Apply the same SAE block rules as live execution, with a request-local inspector.
+pub fn execute_traced<B: Base>(net: Net, blk: &CBlock, base_fee: u64, parent_time: u64, base: B, trace: Trace) -> Result<Outcome<B>> {
+    run(net, blk, base_fee, parent_time, base, false, false, Some(trace))
 }
 
 pub struct Recorded {
@@ -56,8 +61,11 @@ pub fn execute_changes<B: Base>(net: Net, blk: &CBlock, base_fee: u64, parent_ti
     Ok(Recorded { sets: db.sets, txs })
 }
 
-fn run<B: Base>(net: Net, blk: &CBlock, base_fee: u64, parent_time: u64, base: B, keep_reads: bool, record: bool) -> Result<Outcome<B>> {
+fn run<B: Base>(net: Net, blk: &CBlock, base_fee: u64, parent_time: u64, base: B, keep_reads: bool, record: bool, trace: Option<Trace>) -> Result<Outcome<B>> {
     let (mut ex, eb) = prepare(net, blk, base_fee, base, keep_reads, record)?;
+    if let Some(trace) = trace {
+        ex.set_trace(trace);
+    }
     let result = ex.execute_block(&eb, parent_time).with_context(|| format!("execute block {}", blk.header.number))?;
     let predicates_trusted = ex.predicates_trusted;
     let (db, op_gas, atomic_txs, op_accounts) = finish(net, blk, ex)?;

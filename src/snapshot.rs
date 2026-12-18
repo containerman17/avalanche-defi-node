@@ -679,10 +679,10 @@ pub fn restore(db: &Path, manifest: &str, archive: bool, from: Option<&str>) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn fixture(dir: &Path) -> Result<()> {
+    pub(crate) fn fixture(dir: &Path) -> Result<()> {
         use firewood_storage::NodeHashAlgorithm::Ethereum;
         fs::create_dir(dir)?;
         let db = firewood::open(

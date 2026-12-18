@@ -1,5 +1,6 @@
 use anyhow::{bail, ensure, Context, Result};
 use avalanche_defi_node::{
+    rpc,
     server::{Hub, Listener, State},
     snapshot,
 };
@@ -10,13 +11,14 @@ use store::{Config, Store};
 
 const HELP: &str = "defi-node --db DIR [--socket PATH] [--archive [--from YYYY-MM-DD]]
           [--manifest PATH_OR_URL] [--net mainnet|fuji] [--allow-mainnet]
-          [--p-snapshot PATH] [--quiet] [--serve-only]
+          [--p-snapshot PATH] [--quiet] [--serve-only] [--rpc IP:PORT]
 defi-node snapshot --db STOPPED_DIR --out NEW_DIR";
 
 #[derive(Default)]
 struct Options {
     db: PathBuf,
     socket: PathBuf,
+    rpc: Option<std::net::SocketAddr>,
     out: Option<PathBuf>,
     net: Option<Net>,
     allow: bool,
@@ -53,6 +55,7 @@ fn main() -> Result<()> {
             "--db" => opt.db = value()?.into(),
             "--out" if export => opt.out = Some(value()?.into()),
             _ if export => bail!("unknown snapshot argument {arg}"),
+            "--rpc" => opt.rpc = Some(value()?.parse()?),
             "--socket" => opt.socket = value()?.into(),
             "--net" => {
                 opt.net = Some(match value()?.as_str() {
@@ -159,6 +162,19 @@ fn run(db: &mut Store, opt: &Options, net: Net) -> Result<()> {
         hub.clone(),
         network.as_ref().map(|(_, tx, _)| tx.clone()),
     )?;
+    let _rpc = if let Some(addr) = opt.rpc {
+        let service = rpc::Rpc::new(
+            hub.state.clone(),
+            net,
+            opt.db.clone(),
+            network.as_ref().map(|(_, tx, _)| tx.clone()),
+        );
+        let listener = rpc::Listener::bind(addr, service)?;
+        eprintln!("JSON-RPC listening on {}", listener.local_addr());
+        Some(listener)
+    } else {
+        None
+    };
     eprintln!(
         "{} height {} socket {}",
         net.name(),
