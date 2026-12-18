@@ -591,7 +591,7 @@ impl<'a> Source<'a> {
         Self { manifest, web }
     }
 
-    fn reader(&self, asset: Option<&str>) -> Result<Box<dyn Read>> {
+    fn reader(&self, asset: Option<&str>, offset: u64) -> Result<Box<dyn Read>> {
         if let Some(web) = &self.web {
             let url = match asset {
                 Some(name) => {
@@ -603,7 +603,23 @@ impl<'a> Source<'a> {
                 }
                 None => self.manifest.to_owned(),
             };
-            return Ok(Box::new(web.get(&url).call()?.into_reader()));
+            let mut request = web.get(&url).set("Accept-Encoding", "identity");
+            if offset != 0 {
+                request = request.set("Range", &format!("bytes={offset}-"));
+            }
+            let response = request.call()?;
+            if offset != 0 {
+                let start = format!("bytes {offset}-");
+                ensure!(
+                    response.status() == 206
+                        && response
+                            .header("Content-Range")
+                            .is_some_and(|s| s.starts_with(&start)),
+                    "server did not resume {} at {offset}",
+                    asset.unwrap_or(MANIFEST)
+                );
+            }
+            return Ok(Box::new(response.into_reader()));
         }
         let file = Path::new(self.manifest);
         let path = match asset {
@@ -617,19 +633,30 @@ impl<'a> Source<'a> {
         let path = dst.join(target);
         fs::create_dir_all(path.parent().unwrap())?;
         let mut out = File::create_new(&path)?;
-        let mut input = self.reader(Some(&asset.path))?;
         let mut data = vec![0; 1024 * 1024];
         let mut total = 0u64;
         let mut hash = Sha256::new();
-        loop {
-            let n = input.read(&mut data)?;
-            if n == 0 {
-                break;
+        // A large public checkpoint can outlive an individual HTTP connection.
+        // Only resume a partial transfer. Keep hashing the same byte stream.
+        let mut retries = 0;
+        'download: loop {
+            let mut input = self.reader(Some(&asset.path), total)?;
+            loop {
+                let n = match input.read(&mut data) {
+                    Ok(0) if total == asset.bytes => break 'download,
+                    Ok(0) | Err(_) if self.web.is_some() && total < asset.bytes && retries < 32 => {
+                        retries += 1;
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue 'download;
+                    }
+                    Ok(0) => break 'download,
+                    result => result?,
+                };
+                total = total.checked_add(n as u64).context("size overflow")?;
+                ensure!(total <= asset.bytes, "oversized file {}", asset.path);
+                hash.update(&data[..n]);
+                out.write_all(&data[..n])?;
             }
-            total = total.checked_add(n as u64).context("size overflow")?;
-            ensure!(total <= asset.bytes, "oversized file {}", asset.path);
-            hash.update(&data[..n]);
-            out.write_all(&data[..n])?;
         }
         ensure!(
             total == asset.bytes && format!("{:x}", hash.finalize()) == asset.sha256,
@@ -644,7 +671,7 @@ impl<'a> Source<'a> {
 pub fn restore(db: &Path, manifest: &str, archive: bool, from: Option<&str>) -> Result<()> {
     let source = Source::new(manifest);
     let manifest: Manifest =
-        serde_json::from_reader(std::io::BufReader::new(source.reader(None)?))?;
+        serde_json::from_reader(std::io::BufReader::new(source.reader(None, 0)?))?;
     manifest.validate()?;
     let selected = manifest.select(archive, from)?;
     staged(db, |dir| {
@@ -798,6 +825,53 @@ pub(crate) mod tests {
         assert_eq!(db.height(), 3);
         drop(hub);
         db.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn resume_an_interrupted_checkpoint_download() -> Result<()> {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/manifest.json", listener.local_addr()?);
+        let server = std::thread::spawn(move || {
+            for (status, body) in [
+                ("200 OK\r\nContent-Length: 6", "abc"),
+                (
+                    "206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6",
+                    "def",
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request: Vec<_> = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|s| !s.is_empty())
+                    .collect();
+                assert_eq!(request[0], "GET /code.bin HTTP/1.1");
+                assert_eq!(
+                    request
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case("range: bytes=3-")),
+                    body == "def"
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+            }
+        });
+        let dst = tempfile::tempdir()?;
+        let file = Asset {
+            path: "code.bin".into(),
+            bytes: 6,
+            sha256: format!("{:x}", Sha256::digest(b"abcdef")),
+        };
+        Source::new(&url).fetch(dst.path(), &file, &file.path)?;
+        server.join().unwrap();
+        assert_eq!(fs::read(dst.path().join("code.bin"))?, b"abcdef");
         Ok(())
     }
 
