@@ -102,6 +102,19 @@ pub(crate) struct BootstrapWeights {
 }
 
 impl BootstrapWeights {
+    pub fn from_seed(pc: &PChain, seed: pchain::SeedHistory) -> Option<Self> {
+        let through = pc.height();
+        let mut w = Self {
+            from: seed.from,
+            through,
+            current: Arc::new(ValidatorSet::new(&BTreeMap::new())),
+            last: pc.validators(through)?,
+            changes: seed.changes,
+        };
+        w.at(seed.from)?;
+        Some(w)
+    }
+
     pub fn new(pc: &PChain) -> Option<Self> {
         let from = pc.oldest_height();
         let current = pc.validators(from)?;

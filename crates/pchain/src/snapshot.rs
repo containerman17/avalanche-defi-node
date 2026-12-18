@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::{id32, Error, Kind, Network, NodeId, Result, Staker, State, TxId, ValidatorSet, FUJI, MAINNET};
+use crate::{id32, Error, Kind, Network, NodeId, Result, SeedHistory, Staker, State, TxId, ValidatorSet, FUJI, MAINNET};
 
 const MAGIC: &str = "pchain-snapshot 1\n";
 const COLUMNS: &str = "# kind node tx weight start end reward shares delegatee_reward compound_shares next_period\n";
@@ -35,6 +35,7 @@ pub(crate) struct Loaded {
     pub st: State,
     pub history: Vec<(u64, ValidatorSet)>,
     pub history_from: u64,
+    pub seed: Option<SeedHistory>,
 }
 
 pub(crate) fn unpack(b: &[u8]) -> Result<Vec<u8>> {
@@ -128,7 +129,7 @@ fn num<T: std::str::FromStr>(s: &str) -> Result<T> {
     s.parse().map_err(|_| bad(format!("bad number {s}")))
 }
 
-pub(crate) fn parse(b: &[u8]) -> Result<Loaded> {
+pub(crate) fn parse(b: &[u8], window: u64) -> Result<Loaded> {
     let text = std::str::from_utf8(b).map_err(|_| bad("not utf-8"))?;
     if !text.starts_with(MAGIC) || !text.ends_with('\n') {
         return Err(bad("not a snapshot or torn"));
@@ -204,6 +205,7 @@ pub(crate) fn parse(b: &[u8]) -> Result<Loaded> {
     let head = it.next().ok_or_else(|| bad("no history line"))?;
     let mut history: Vec<(u64, ValidatorSet)> = Vec::new();
     let history_from;
+    let mut seed = None;
     if head == "history 0" {
         history.push((height, ValidatorSet::new(&st.weights)));
         history_from = height;
@@ -214,6 +216,12 @@ pub(crate) fn parse(b: &[u8]) -> Result<Loaded> {
         }
         let k: usize = num(f[1])?;
         history_from = num(f[3])?;
+        // A supplied archive seed may precede the C checkpoint by months.
+        // Build heaps only for the live window, keep older changes as rows.
+        let cutoff = height.saturating_sub(window);
+        if history_from < cutoff {
+            seed = Some(SeedHistory { from: history_from, changes: Default::default() });
+        }
         let mut cur: BTreeMap<NodeId, u64> = BTreeMap::new();
         let mut at: Option<u64> = None;
         for _ in 0..k {
@@ -226,29 +234,36 @@ pub(crate) fn parse(b: &[u8]) -> Result<Loaded> {
             if at.is_some_and(|a| h < a) || h > height {
                 return Err(bad("history out of order"));
             }
-            if at.is_some_and(|a| h != a) {
-                history.push((at.unwrap(), ValidatorSet::new(&cur)));
+            if at.is_none() && h > history_from {
+                return Err(bad("history does not cover its range"));
+            }
+            if let Some(a) = at.filter(|&a| h != a && h > cutoff) {
+                history.push((a, ValidatorSet::new(&cur)));
             }
             at = Some(h);
+            let node = f[2].parse()?;
             let w: u64 = num(f[3])?;
+            if let Some(seed) = &mut seed {
+                seed.changes.push_back((h, node, w));
+            }
             if w == 0 {
-                cur.remove(&f[2].parse()?);
+                cur.remove(&node);
             } else {
-                cur.insert(f[2].parse()?, w);
+                cur.insert(node, w);
             }
         }
         history.push((at.ok_or_else(|| bad("empty history"))?, ValidatorSet::new(&cur)));
         if cur != st.weights {
             return Err(bad("history does not end at the staker set"));
         }
-        if history[0].0 > history_from || history_from > height {
+        if history_from > height {
             return Err(bad("history does not cover its range"));
         }
     }
     if it.next().is_some() {
         return Err(bad("trailing lines"));
     }
-    Ok(Loaded { net, st, history, history_from })
+    Ok(Loaded { net, st, history, history_from, seed })
 }
 
 /// Local snapshot files in `dir`, newest first.

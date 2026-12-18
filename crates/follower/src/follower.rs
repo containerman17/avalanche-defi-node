@@ -806,14 +806,20 @@ impl Follower {
         *shared.net.lock().unwrap() = Some(net.clone());
         let network = Network::of_chain(&o.chain).ok_or_else(|| anyhow!("unknown C-Chain ID {}", o.chain))?;
         let dir = o.dir.join("pchain");
-        let pc = match o.p_snapshot.take() {
-            Some(snapshot) => PChain::from_snapshot(&dir, &snapshot),
-            None => PChain::open(&dir, network.snapshot()),
+        let (pc, seed) = match o.p_snapshot.take() {
+            Some(snapshot) => PChain::from_snapshot_with_history(&dir, &snapshot),
+            None => PChain::open(&dir, network.snapshot()).map(|pc| (pc, None)),
         }.map_err(|e| anyhow!("pchain open: {e}"))?;
         if pc.network().name != network.pchain_name() {
             bail!("P snapshot is for {}, the C-Chain is on {}", pc.network().name, network.pchain_name());
         }
         println!("FOLLOWER node {} P height {} (snapshot), chain {}", net.node_id(), pc.height(), short(&o.chain));
+        let weights = match seed {
+            Some(seed) if shared.archive().is_some() => {
+                Some(BootstrapWeights::from_seed(&pc, seed).ok_or_else(|| anyhow!("incomplete P seed"))?)
+            }
+            _ => None,
+        };
         shared.local.refresh(&pc);
         let mut env = CEnv::new(net.clone(), o.chain, pc, out, vrx, o.log);
         env.shared = shared.clone();
@@ -855,7 +861,7 @@ impl Follower {
             p_beacons,
             p_save: Instant::now(),
             saving: None,
-            weights: None,
+            weights,
             o,
             disc: None,
             bf_req: BF_LO,
@@ -1804,7 +1810,7 @@ impl Follower {
         self.pacer.with(|s| s.paused = true);
         self.env.forecast_at = None;
         *self.shared.target.lock().unwrap() = None;
-        if self.shared.archive().is_some() {
+        if self.shared.archive().is_some() && self.weights.is_none() {
             self.weights = Some(BootstrapWeights::new(&self.env.pc).ok_or_else(|| anyhow!("incomplete P seed"))?);
         }
         self.engine = None;
@@ -2160,6 +2166,27 @@ mod tests {
         s.push_str(&format!("sha256 {sum}\n"));
         let _ = std::fs::remove_dir_all(dir);
         PChain::open(dir, s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn archive_keeps_seed_changes_before_the_live_p_window() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("early-weights-{}", std::process::id()));
+        let text = p_at(&dir, 3000).snapshot_text_no_history();
+        let node = pchain::NodeId([3; 20]);
+        let mut seed = text.split_once("history 0").unwrap().0.to_owned();
+        seed.push_str(&format!("history 3 from 1\nH 1 {node} 4\nH 2 {node} 100\nH 2500 {node} 2000000000000\n"));
+        seed.push_str(&format!("sha256 {:x}\n", Sha256::digest(seed.as_bytes())));
+        let (pc, early) = PChain::from_snapshot_with_history(&dir, seed.as_bytes()).unwrap();
+        assert!(pc.validators(1).is_none());
+        assert_eq!(pc.validators(pc.oldest_height()).unwrap().weight(&node), 100);
+        let mut weights = BootstrapWeights::from_seed(&pc, early.unwrap()).unwrap();
+        assert!(weights.at(0).is_none());
+        assert_eq!(weights.at(1).unwrap().weight(&node), 4);
+        assert_eq!(weights.at(2).unwrap().weight(&node), 100);
+        assert_eq!(weights.at(2499).unwrap().weight(&node), 100);
+        assert_eq!(weights.at(2500).unwrap(), pc.validators(3000).unwrap());
+        assert!(weights.at(3001).is_none());
     }
 
     fn scripted_opts(dir: std::path::PathBuf) -> Opts {

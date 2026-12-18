@@ -182,6 +182,12 @@ impl Default for Config {
     }
 }
 
+/// Old primary weights for an archive catching up in ascending C height order.
+pub struct SeedHistory {
+    pub from: u64,
+    pub changes: VecDeque<(u64, NodeId, u64)>,
+}
+
 /// The committed state (a snapshot describes exactly this).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct State {
@@ -434,22 +440,26 @@ impl PChain {
     }
 
     pub fn open_with(dir: &Path, built_in_snapshot: &[u8], cfg: Config) -> Result<PChain> {
-        Self::open_snapshot(dir, built_in_snapshot, cfg, true)
+        Self::open_snapshot(dir, built_in_snapshot, cfg, true).map(|(pc, _)| pc)
     }
 
     /// An explicit seed can predate all local checkpoints. The earlier validator
     /// weights are needed when rebuilding an archive from an older C-Chain root.
     pub fn from_snapshot(dir: &Path, snapshot: &[u8]) -> Result<PChain> {
+        Self::from_snapshot_with_history(dir, snapshot).map(|(pc, _)| pc)
+    }
+
+    pub fn from_snapshot_with_history(dir: &Path, snapshot: &[u8]) -> Result<(PChain, Option<SeedHistory>)> {
         Self::open_snapshot(dir, snapshot, Config::default(), false)
     }
 
-    fn open_snapshot(dir: &Path, built_in_snapshot: &[u8], cfg: Config, resume: bool) -> Result<PChain> {
+    fn open_snapshot(dir: &Path, built_in_snapshot: &[u8], cfg: Config, resume: bool) -> Result<(PChain, Option<SeedHistory>)> {
         let text = snapshot::unpack(built_in_snapshot)?;
-        let mut best = snapshot::parse(&text)?;
+        let mut best = snapshot::parse(&text, cfg.window)?;
         for (_, path) in if resume { snapshot::local_files(dir)? } else { vec![] } {
             // A torn or wrong-checksum file is skipped.
             let Ok(text) = std::fs::read(&path) else { continue };
-            let Ok(s) = snapshot::parse(&text) else { continue };
+            let Ok(s) = snapshot::parse(&text, cfg.window) else { continue };
             if s.net.name == best.net.name && s.st.height > best.st.height {
                 best = s;
             }
@@ -464,7 +474,7 @@ impl PChain {
             history_from: best.history_from,
         };
         c.prune();
-        Ok(c)
+        Ok((c, best.seed))
     }
 
     pub fn network(&self) -> &Network {
