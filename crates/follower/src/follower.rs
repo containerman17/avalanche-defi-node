@@ -835,7 +835,7 @@ impl Follower {
         let dir = o.dir.join("pchain");
         let (pc, seed) = match o.p_snapshot.take() {
             Some(snapshot) => PChain::from_snapshot_with_history(&dir, &snapshot),
-            None => PChain::open(&dir, network.snapshot()).map(|pc| (pc, None)),
+            None => PChain::open_with_history(&dir, network.snapshot()),
         }.map_err(|e| anyhow!("pchain open: {e}"))?;
         if pc.network().name != network.pchain_name() {
             bail!("P snapshot is for {}, the C-Chain is on {}", pc.network().name, network.pchain_name());

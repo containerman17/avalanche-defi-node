@@ -436,7 +436,12 @@ impl PChain {
     /// newer than `built_in_snapshot`, else the built-in one (plain text or
     /// zlib-compressed text).
     pub fn open(dir: &Path, built_in_snapshot: &[u8]) -> Result<PChain> {
-        Self::open_with(dir, built_in_snapshot, Config::default())
+        Self::open_with_history(dir, built_in_snapshot).map(|(pc, _)| pc)
+    }
+
+    /// A restored release may carry more validator history than the live window.
+    pub fn open_with_history(dir: &Path, built_in_snapshot: &[u8]) -> Result<(PChain, Option<SeedHistory>)> {
+        Self::open_snapshot(dir, built_in_snapshot, Config::default(), true)
     }
 
     pub fn open_with(dir: &Path, built_in_snapshot: &[u8], cfg: Config) -> Result<PChain> {

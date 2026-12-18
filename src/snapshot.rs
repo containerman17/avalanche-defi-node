@@ -552,10 +552,11 @@ impl Manifest {
             ensure!(from.is_none(), "--from requires --archive");
             return Ok(&[]);
         }
-        ensure!(!self.weeks.is_empty(), "release has no archive");
         let Some(from) = from else {
+            // A fresh checkpoint can start an archive at its first successor.
             return Ok(&self.weeks);
         };
+        ensure!(!self.weeks.is_empty(), "release has no archive");
         let date = time::Date::parse(
             from,
             time::macros::format_description!("[year]-[month]-[day]"),
@@ -831,6 +832,14 @@ pub(crate) mod tests {
                 && !state.join("archive").exists()
                 && !state.join(CONTEXT).exists()
         );
+        let seed = dir.join("seed");
+        create(&state, &seed)?;
+        let seed_manifest = seed.join(MANIFEST);
+        let seed_manifest = seed_manifest.to_str().unwrap();
+        let start = dir.join("start");
+        assert!(restore(&start, seed_manifest, true, Some("1970-01-05")).is_err());
+        restore(&start, seed_manifest, true, None)?;
+        assert!(start.join(TIP).exists() && !start.join(CONTEXT).exists());
         let mut bad: Manifest = serde_json::from_reader(File::open(&file)?)?;
         bad.files[0].path = "../outside".into();
         assert!(bad.validate().is_err());
