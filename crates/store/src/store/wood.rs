@@ -309,7 +309,7 @@ impl Wood {
         Ok(got)
     }
 
-    pub(super) fn close(self, file: &File) -> Result<()> {
+    pub(super) fn close(self, file: &File) -> Result<Arc<File>> {
         drop(self.view);
         drop(self.finalized);
         self.db.close()?;
@@ -317,7 +317,7 @@ impl Wood {
         if self.failed {
             return corrupt("closed after Firewood publication failed");
         }
-        Ok(())
+        Ok(self._lock)
     }
 }
 

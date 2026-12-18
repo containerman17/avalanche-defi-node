@@ -25,6 +25,8 @@ Omit `--from` for all available weeks. A date includes the covering week through
 
 Send SIGINT or SIGTERM and wait for exit. To prepare a local release from a stopped node with a saved P tip, run `target/release/defi-node snapshot --db state --out release`. Keep the manifest and its files together. The command does no uploading. The old R2 manifest below is for the offline converter only.
 
+On a publisher without space for a second copy, add `--index-only`. This opens and closes the stopped database in place. The output contains the manifest and week predecessor contexts. Upload the contexts from that output directory and only the listed data files from the stopped database. Keep the node stopped until those files have been copied and verified. Publish the manifest last. Never publish the whole node directory.
+
 ## Socket
 
 Mount the socket directory into clients. Give access only to trusted clients. Every client may submit signed transactions. All connections receive new events, including catch-up, without a subscription or replay. Rebuild caches on disconnect. A blocked reader can be dropped. Clients decide when a tip is fresh enough to act on.

@@ -90,6 +90,11 @@ impl Store {
     }
 
     pub fn close(self) -> Result<()> {
+        self.close_locked().map(drop)
+    }
+
+    /// A stopped publisher holds this handle while hashing the committed files.
+    pub fn close_locked(self) -> Result<Arc<File>> {
         let file = File::open(self.cfg.dir.join("firewood/firewood.db"))?;
         self.fw.close(&file)
     }

@@ -1,5 +1,5 @@
-//! Stopped releases. The source is locked, never opened for recovery.
-//! Files are verified in a private staging directory before publication.
+//! Stopped releases. A standalone copy recovers only the private staging
+//! directory. The low-space publisher opens the stopped database in place.
 use anyhow::{ensure, Context, Result};
 use history::{History, WeekRange};
 use sae::{
@@ -13,6 +13,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 
@@ -228,6 +229,10 @@ fn state_files(p: Option<u64>) -> Vec<String> {
 }
 
 fn checkpoint(dir: &Path) -> Result<Checkpoint> {
+    locked_checkpoint(dir).map(|(state, _)| state)
+}
+
+fn locked_checkpoint(dir: &Path) -> Result<(Checkpoint, Arc<File>)> {
     let config = store::Config::existing(dir)?;
     let network = config.network_id;
     let p_height = p_height(dir, network)?;
@@ -239,8 +244,7 @@ fn checkpoint(dir: &Path) -> Result<Checkpoint> {
         root: store::hex(&store.root()),
         p_height,
     };
-    store.close()?;
-    Ok(state)
+    Ok((state, store.close_locked()?))
 }
 
 fn check_head(history: &History, state: &Checkpoint) -> Result<()> {
@@ -380,7 +384,7 @@ fn staged(out: &Path, populate: impl FnOnce(&Path) -> Result<()>) -> Result<()> 
     Ok(())
 }
 
-fn copy_archive(db: &Path, dir: &Path) -> Result<()> {
+fn check_archive(db: &Path, copy_to: Option<&Path>) -> Result<()> {
     let path = db.join("archive");
     ensure!(!path.is_symlink(), "symlinked archive");
     let lock = File::open(&path)?;
@@ -403,23 +407,28 @@ fn copy_archive(db: &Path, dir: &Path) -> Result<()> {
             "bad archive path"
         );
         for file in database_files(db, first)? {
-            duplicate(db, dir, &file)?;
+            if let Some(dir) = copy_to {
+                duplicate(db, dir, &file)?;
+            }
         }
     }
     Ok(())
 }
 
-fn make_weeks(db: &Path, dir: &Path, state: &Checkpoint) -> Result<Vec<Week>> {
+fn make_weeks(db: &Path, source: &Path, dir: &Path, state: &Checkpoint) -> Result<Vec<Week>> {
     if !db.join("archive").try_exists()? {
         return Ok(vec![]);
     }
-    copy_archive(db, dir)?;
-    if !dir.join("archive").try_exists()? {
+    check_archive(db, (source != db).then_some(source))?;
+    if !source.join("archive").try_exists()? {
+        return Ok(vec![]);
+    }
+    let history = History::open(source.join("archive"))?;
+    if history.first().is_none() {
         return Ok(vec![]);
     }
     check_source(db, CONTEXT)?;
     let seed = context(db)?;
-    let history = History::open(dir.join("archive"))?;
     check_head(&history, state)?;
     let ranges = history.ranges();
     fs::create_dir(dir.join("contexts"))?;
@@ -440,9 +449,9 @@ fn make_weeks(db: &Path, dir: &Path, state: &Checkpoint) -> Result<Vec<Week>> {
         ..
     } in ranges
     {
-        let files = database_files(dir, first)?
+        let files = database_files(source, first)?
             .into_iter()
-            .map(|p| describe(dir, p))
+            .map(|p| describe(source, p))
             .collect::<Result<_>>()?;
         weeks.push(Week {
             first,
@@ -458,25 +467,44 @@ fn make_weeks(db: &Path, dir: &Path, state: &Checkpoint) -> Result<Vec<Week>> {
 
 /// Produce a self-contained release in a new directory, with no node identity.
 pub fn create(db: &Path, out: &Path) -> Result<()> {
+    export(db, out, true)
+}
+
+/// Generate only a manifest and the predecessor contexts. Keep the node stopped
+/// until the files named by the manifest have been uploaded and verified.
+pub fn index(db: &Path, out: &Path) -> Result<()> {
+    export(db, out, false)
+}
+
+fn export(db: &Path, out: &Path, copy: bool) -> Result<()> {
     ensure!(
         !db.is_symlink() && !db.join("HALT").try_exists()?,
         "invalid or halted database"
     );
-    let lock = File::open(db)?;
-    lock.try_lock()
-        .context("stop the node before taking a snapshot")?;
     let network = store::Config::existing(db)?.network_id;
     let p = p_height(db, network)?;
     staged(out, |dir| {
         let paths = state_files(p);
-        for name in &paths {
-            duplicate(db, dir, name)?;
-        }
-        let state = checkpoint(dir)?;
-        let weeks = make_weeks(db, dir, &state)?;
+        let (source, state, _lock) = if copy {
+            let lock = Arc::new(File::open(db)?);
+            lock.try_lock()
+                .context("stop the node before taking a snapshot")?;
+            for name in &paths {
+                duplicate(db, dir, name)?;
+            }
+            (dir, checkpoint(dir)?, lock)
+        } else {
+            for name in &paths {
+                check_source(db, name)?;
+            }
+            let (state, lock) = locked_checkpoint(db)?;
+            (db, state, lock)
+        };
+        ensure!(p == state.p_height, "P checkpoint changed during export");
+        let weeks = make_weeks(db, source, dir, &state)?;
         let files = paths
             .into_iter()
-            .map(|p| describe(dir, p))
+            .map(|p| describe(source, p))
             .collect::<Result<_>>()?;
         let manifest = Manifest {
             version: 1,
@@ -872,6 +900,33 @@ pub(crate) mod tests {
         Source::new(&url).fetch(dst.path(), &file, &file.path)?;
         server.join().unwrap();
         assert_eq!(fs::read(dst.path().join("code.bin"))?, b"abcdef");
+        Ok(())
+    }
+
+    #[test]
+    fn publish_stopped_files_without_a_second_database() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let src = path.join("node");
+        fixture(&src)?;
+        let out = path.join("catalog");
+        let lock = File::open(&src)?;
+        lock.try_lock()?;
+        assert!(index(&src, &out).is_err());
+        drop(lock);
+        index(&src, &out)?;
+        let file = out.join(MANIFEST);
+        let catalog: Manifest = serde_json::from_reader(File::open(&file)?)?;
+        assert_eq!(catalog.weeks.len(), 2);
+        for asset in catalog
+            .files
+            .iter()
+            .chain(catalog.weeks.iter().flat_map(|w| &w.files))
+        {
+            assert!(!out.join(&asset.path).exists());
+            duplicate(&src, &out, &asset.path)?;
+        }
+        restore(&path.join("restored"), file.to_str().unwrap(), true, None)?;
         Ok(())
     }
 

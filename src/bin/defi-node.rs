@@ -12,7 +12,7 @@ use store::{Config, Store};
 const HELP: &str = "defi-node --db DIR [--socket PATH] [--archive [--from YYYY-MM-DD]]
           [--manifest PATH_OR_URL] [--net mainnet|fuji] [--allow-mainnet]
           [--p-snapshot PATH] [--quiet] [--serve-only] [--rpc IP:PORT]
-defi-node snapshot --db STOPPED_DIR --out NEW_DIR";
+defi-node snapshot --db STOPPED_DIR --out NEW_DIR [--index-only]";
 
 #[derive(Default)]
 struct Options {
@@ -20,6 +20,7 @@ struct Options {
     socket: PathBuf,
     rpc: Option<std::net::SocketAddr>,
     out: Option<PathBuf>,
+    index_only: bool,
     net: Option<Net>,
     allow: bool,
     quiet: bool,
@@ -54,6 +55,7 @@ fn main() -> Result<()> {
             }
             "--db" => opt.db = value()?.into(),
             "--out" if export => opt.out = Some(value()?.into()),
+            "--index-only" if export => opt.index_only = true,
             _ if export => bail!("unknown snapshot argument {arg}"),
             "--rpc" => opt.rpc = Some(value()?.parse()?),
             "--socket" => opt.socket = value()?.into(),
@@ -76,7 +78,12 @@ fn main() -> Result<()> {
     }
     ensure!(!opt.db.as_os_str().is_empty(), "--db required");
     if export {
-        return snapshot::create(&opt.db, &opt.out.context("--out required")?);
+        let out = opt.out.context("--out required")?;
+        return if opt.index_only {
+            snapshot::index(&opt.db, &out)
+        } else {
+            snapshot::create(&opt.db, &out)
+        };
     }
     if opt.socket.as_os_str().is_empty() {
         opt.socket = opt.db.join("state.sock");
