@@ -2,14 +2,22 @@
 
 Rust Avalanche C-Chain state server for Linux. The native follower tracks P-Chain validators and C-Chain consensus. It executes SAE blocks locally, publishes finalized state through one Unix socket and can retain a weekly archive. Mainnet and Fuji only. The binary interface is in [src/wire.rs](src/wire.rs) and [src/server](src/server). The crate re-exports its component libraries.
 
-## Start
+## Start from October 3, 2026
 
-Build with Rust 1.100.1 or later. Use a writable private copy of a Firewood 9000 checkpoint for each instance. The [fork](https://github.com/slippage-samurai/firewood/commit/10cca6e167fba63a7a3260d8b9647d9f01a655bf) uses a different format from stock Firewood. Never open shared or hard-linked files.
+Build with Rust 1.100.1 or later. Use a new writable directory on a local SSD. The [Firewood fork](https://github.com/slippage-samurai/firewood/commit/10cca6e167fba63a7a3260d8b9647d9f01a655bf) uses format 9000. Never open shared or hard-linked files.
 
 ```sh
 cargo build --release --locked --bin defi-node
-target/release/defi-node --db state --allow-mainnet --socket state/state.sock
+base=https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000
+target/release/defi-node --db state --net mainnet --allow-mainnet \
+  --manifest "$base/96644300/manifest.json" --archive
 ```
+
+The [October 3 checkpoint](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/96644300/manifest.json) contains state at C-Chain height 96,644,300, bytecode and the P-Chain validator history needed to start recording at 96,644,301. Its manifest SHA-256 is `7cd9fd2d5234552ca847b2b98e7cf01d09db631ba4b5fb0c727f4a3aa6ed527f`. The client verifies the length and SHA-256 of each file against the manifest. Allow 65.44 GB for this seed, temporary space for the signed blocks (about 25.3 GB through December 18), and room for state and archive growth.
+
+Omit `--archive` for a pruned node. For the newest published release, substitute `"$base/$(curl -fsS "$base/latest.txt")"` for the manifest URL. Restart an archive with `target/release/defi-node --db state --archive --allow-mainnet`. Clients can connect to `state/state.sock` during catch-up.
+
+## Checkpoints and restarts
 
 A fresh checkpoint contains `checkpoint.json`, `code.bin` and `firewood/firewood.db`. Verify the publisher's hashes before opening. The checkpoint at 103134336 needs 66.42 GB plus growth and follower space. The follower needs accepted blocks starting 256 heights before the checkpoint and a descendant that settles its exact root. On an interrupted catch-up the follower rechecks saved signed blocks against a fresh peer poll and downloads missing ranges. Allow temporary space for these blocks in `follower/backfill.tmp`. The file is removed after a successful round. An existing directory is reused on restart. Use `--serve-only` for local reads with networking disabled. `--net mainnet` or `--net fuji` optionally checks the checkpoint network. Mainnet networking requires `--allow-mainnet`.
 
