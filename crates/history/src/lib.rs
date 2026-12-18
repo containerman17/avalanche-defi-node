@@ -183,6 +183,10 @@ impl History {
                 w.append(b, receipts, changes)?;
             }
             _ => {
+                // A sealed week never gets another write to flush its last partial memtable.
+                if let Some(previous) = next.last() {
+                    previous.table.rotate_memtable()?;
+                }
                 let tmp = self.0.dir.join(".opening");
                 if tmp.try_exists()? {
                     fs::remove_dir_all(&tmp)?;

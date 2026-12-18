@@ -57,7 +57,9 @@ fn open_store(path: &Path, create: bool) -> Result<(Database, Keyspace)> {
         Database::builder(path).cache_size(8 * 1024 * 1024).worker_threads(1).journal_compression(CompressionType::Lz4).open()?;
     ensure!(create || db.keyspace_exists(TABLE), "missing or incompatible archive keyspace");
     let table = db.keyspace(TABLE, || {
+        // Each open week can hold on to the previous memtable as well.
         KeyspaceCreateOptions::default()
+            .max_memtable_size(8 * 1024 * 1024)
             .data_block_compression_policy(CompressionPolicy::all(CompressionType::Lz4))
             .index_block_compression_policy(CompressionPolicy::all(CompressionType::Lz4))
     })?;
