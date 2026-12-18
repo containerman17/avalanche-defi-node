@@ -13,9 +13,7 @@ fn fixture() -> (tempfile::TempDir, Config) {
         "height": 1, "hash": hex(&hash), "network_id": 1, "root": hex(&EMPTY_ROOT), "code_bytes": 0
     });
     fs::write(dir.join("checkpoint.json"), json.to_string()).unwrap();
-    let mut cfg = Config::existing(dir).unwrap();
-    cfg.epoch = 1;
-    cfg.section_max = 2;
+    let cfg = Config::existing(dir).unwrap();
     (tmp, cfg)
 }
 
@@ -25,194 +23,26 @@ fn block(n: u64, change: AcctChange, wipe: bool, slots: &[(u8, u8)]) -> BlockWri
     for &(k, v) in slots {
         aw.set_slot(&[k; 32], [v; 32]);
     }
-    BlockWrites { height: n, block_hash: keccak256(&n.to_be_bytes()), accounts: vec![aw], codes: vec![] }
+    BlockWrites {
+        height: n,
+        block_hash: keccak256(&n.to_be_bytes()),
+        accounts: vec![aw],
+        codes: vec![],
+    }
 }
 
 fn contract() -> BlockWrites {
     let code = vec![0x60, 1, 0x55];
     let code_hash = keccak256(&code);
-    let acct = Account { nonce: 12, multicoin: true, balance: [0xfe; 32], code_hash };
+    let acct = Account {
+        nonce: 12,
+        multicoin: true,
+        balance: [0xfe; 32],
+        code_hash,
+    };
     let mut w = block(2, AcctChange::Set(acct), false, &[(1, 5), (2, 7)]);
     w.codes.push((code_hash, code));
     w
-}
-
-#[test]
-fn forks_wipes_and_archive() -> Result<()> {
-    let (_tmp, mut cfg) = fixture();
-    cfg.archive = true;
-    let archive_dir = cfg.dir.join("history");
-    fs::create_dir(&archive_dir)?;
-    cfg.archive_dir = Some(archive_dir.clone());
-    let mut s = Store::open(cfg.clone())?;
-    assert!(Store::open(cfg.clone()).is_err());
-    let w = contract();
-    let key = w.accounts[0].key;
-    let mut model = Model::default();
-    model.apply(&w);
-    let p = s.spec(None, &w)?;
-    assert_eq!(p.root, model.state_root(true));
-    assert_eq!(s.at(Some(&p)).storage_root_hashed(&key)?, Model::storage_root(&model.accts[&key].1));
-    let wiped = block(3, AcctChange::None, true, &[(1, 4), (1, 8)]);
-    let deleted = block(3, AcctChange::Delete, false, &[]);
-    let lost = s.spec(Some(&p), &deleted)?;
-    assert_eq!(lost.root, EMPTY_ROOT);
-    let early = s.spec_state(Some(&p), &wiped)?;
-    assert!(!early.rooted);
-    assert_eq!(s.at(Some(&early)).storage(&[1; 20], &[1; 32])?, [8; 32]);
-    assert!(s.spec(Some(&early), &block(4, AcctChange::None, false, &[])).is_err());
-    let child = s.spec(Some(&p), &wiped)?;
-    s.set_head(Some(Arc::new(child.clone())));
-    assert_eq!(s.storage(&[1; 20], &[2; 32])?, [0; 32]);
-    assert!(s.at(None).account_hashed(&key)?.is_none());
-    assert_eq!(s.code(&w.codes[0].0)?.unwrap().as_ref(), w.codes[0].1);
-    s.set_head(None);
-    assert_eq!(s.apply_block_raw(&w, b"a")?, p.root);
-    assert!(s.spec(Some(&p), &wiped).is_err());
-    model.apply(&wiped);
-    assert_eq!(child.root, model.state_root(true));
-    assert_eq!(s.apply_block_raw(&wiped, b"b")?, child.root);
-    s.settle(3)?;
-    assert_eq!(s.base_height(), 1);
-    let cleared = block(4, AcctChange::None, false, &[(1, 0)]);
-    model.apply(&cleared);
-    assert_eq!(s.apply_block_raw(&cleared, b"c")?, model.state_root(true));
-    assert_eq!(s.base_height(), 1);
-    assert_eq!(s.storage_root_hashed(&key)?, EMPTY_ROOT);
-    s.close()?;
-    let mut s = Store::open(cfg.clone())?;
-    s.settle(3)?;
-    assert_eq!(s.base_height(), 3);
-    s.wait_index()?;
-    s.close()?;
-    let path = archive_dir.join(wal::seg_name(2));
-    assert!(archive::index_sane(&path));
-    let bytes = fs::read(path)?;
-    let r = wal::raw_at(&bytes, wal::raw_at(&bytes, 0).unwrap().size).unwrap();
-    let (olds, raw) = r.v2.unwrap();
-    assert_eq!(raw, b"b");
-    for (slot, value) in [(1, 5), (2, 7)] {
-        let k = archive::Key::Slot(key, keccak256(&[slot; 32]));
-        assert_eq!(archive::old_value(&wiped, olds, &k)?, Some(archive::Value::Slot([value; 32])));
-    }
-    let s = Store::open(cfg)?;
-    assert_eq!((s.height(), s.root()), (4, model.state_root(true)));
-    let history = archive::Archive::at(&s)?;
-    let slot = archive::Key::Slot(key, keccak256(&[1; 32]));
-    for (n, v) in [(1, 0), (2, 5), (3, 8), (4, 0)] {
-        assert_eq!(history.get(&slot, n)?, archive::Value::Slot([v; 32]));
-    }
-    assert_eq!(history.block_raw(3)?, b"b");
-    assert_eq!(s.account_hashed(&key)?, Some(model.accts[&key].0));
-    assert_eq!(s.code(&w.codes[0].0)?.unwrap().as_ref(), w.codes[0].1);
-    s.close()
-}
-
-#[test]
-fn recover_one_revision_behind_and_torn_tail() -> Result<()> {
-    let (_tmp, cfg) = fixture();
-    let db = cfg.dir.join("firewood/firewood.db");
-    let prev = cfg.dir.join("saved");
-    let mut s = Store::open(cfg.clone())?;
-    let w = contract();
-    s.apply_block(&w)?;
-    s.close()?;
-    fs::copy(&db, &prev)?;
-    let mut s = Store::open(cfg.clone())?;
-    let root = s.apply_block(&block(3, AcctChange::None, false, &[(1, 9)]))?;
-    s.close()?;
-    fs::copy(&prev, &db)?;
-    let tail = cfg.dir.join(wal::seg_name(4));
-    fs::OpenOptions::new().append(true).open(&tail)?.write_all(b"torn")?;
-    let mut s = Store::open(cfg.clone())?;
-    assert_eq!(s.replay.blocks, 1);
-    assert_eq!(s.root(), root);
-    assert_eq!(s.height(), 3);
-    assert_eq!(s.storage(&[1; 20], &[1; 32])?, [9; 32]);
-    assert_eq!(fs::metadata(&tail)?.len(), 0);
-    s.settle(3)?;
-    s.apply_block(&block(4, AcctChange::None, false, &[(1, 6)]))?;
-    s.close()?;
-    assert!(cfg.dir.join(wal::seg_name(2)).exists());
-    let mut s = Store::open(cfg)?;
-    s.settle(3)?;
-    assert!(!s.cfg.dir.join(wal::seg_name(2)).exists());
-    assert_eq!(s.replay.blocks, 0);
-    assert_eq!(s.code(&w.codes[0].0)?.unwrap().as_ref(), w.codes[0].1);
-    s.close()
-}
-
-#[test]
-fn reject_foreign_seed_and_wrong_wal_root() -> Result<()> {
-    let (_tmp, cfg) = fixture();
-    let dir = &cfg.dir;
-    fs::write(dir.join("MANIFEST"), b"flat")?;
-    assert!(Store::open(cfg.clone()).is_err());
-    fs::remove_file(dir.join("MANIFEST"))?;
-    fs::write(dir.join("code.bin"), b"partial")?;
-    assert!(Store::open(cfg.clone()).is_err());
-    fs::write(dir.join("code.bin"), [])?;
-    let mut s = Store::open(cfg.clone())?;
-    let mut bad = contract();
-    bad.codes[0].1[0] ^= 1;
-    assert!(s.apply_block(&bad).is_err());
-    assert_eq!(s.height(), 1);
-    s.close()?;
-    let mut wal = Wal::create(dir, 2)?;
-    wal.append(&[0xaa; 32], &block(2, AcctChange::None, false, &[]))?;
-    wal.close()?;
-    assert!(matches!(Store::open(cfg.clone()), Err(Error::RootMismatch { .. })));
-    let db = firewood::open(dir.join("firewood"), Ethereum, DbConfig::builder().create_if_missing(false).build())?;
-    assert_eq!(root(db.root_hash())?, EMPTY_ROOT);
-    db.close()?;
-    Ok(())
-}
-
-#[test]
-fn refused_root_and_bytecode_recovery() -> Result<()> {
-    let (_tmp, cfg) = fixture();
-    let path = cfg.dir.join("code.delta");
-    let mut s = Store::open(cfg.clone())?;
-    let w = contract();
-    assert!(matches!(s.apply_final(&w, b"raw", Some([1; 32])), Err(Error::RootMismatch { .. })));
-    assert_eq!(s.height(), 1);
-    assert_eq!(s.root(), EMPTY_ROOT);
-    assert_eq!(s.wal.as_ref().unwrap().bytes, 0);
-    assert_eq!(fs::metadata(&path)?.len(), 0);
-    let want = s.spec(None, &w)?.root;
-    assert_eq!(s.apply_final(&w, b"raw", Some(want))?, want);
-    s.close()?;
-    let saved = fs::read(&path)?;
-    let extra = b"uncommitted contract";
-    let hash = keccak256(extra);
-    let mut f = fs::OpenOptions::new().append(true).open(&path)?;
-    code::write(&mut f, &hash, extra)?;
-    f.write_all(b"torn")?;
-    drop(f);
-    let s = Store::open(cfg.clone())?;
-    assert!(s.code(&hash)?.is_none());
-    assert_eq!(fs::read(&path)?, saved);
-    s.close()?;
-    fs::write(&path, [])?;
-    assert!(Store::open(cfg.clone()).is_err());
-    fs::remove_file(&path)?;
-    assert!(Store::open(cfg.clone()).is_err());
-    fs::write(&path, &saved)?;
-    let mut s = Store::open(cfg.clone())?;
-    let same = block(3, AcctChange::None, false, &[]);
-    assert_eq!(s.apply_block(&same)?, want);
-    s.settle(3)?;
-    s.close()?;
-    let mut s = Store::open(cfg.clone())?;
-    assert_eq!((s.height(), s.block_hash(), s.root()), (3, same.block_hash, want));
-    assert_eq!(s.wood().unwrap().revisions[0], 3);
-    s.apply_block(&block(4, AcctChange::None, false, &[(1, 12)]))?;
-    s.settle(3)?;
-    s.close()?;
-    assert!(!cfg.dir.join(wal::seg_name(2)).exists());
-    fs::write(&path, [])?;
-    assert!(matches!(Store::open(cfg), Err(Error::Corrupt(msg)) if msg.contains("shorter")));
-    Ok(())
 }
 
 #[cfg(feature = "dense-snapshots")]
@@ -222,11 +52,22 @@ fn import_skipped_base_and_follow() -> Result<()> {
     use crate::sim::{Gen, GenCfg};
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("base.bin");
-    let mut gen = Gen::new(214, GenCfg { delete_pct: 8, resurrect_pct: 90, ..Default::default() });
+    let mut gen = Gen::new(
+        214,
+        GenCfg {
+            delete_pct: 8,
+            resurrect_pct: 90,
+            ..Default::default()
+        },
+    );
     let mut m = gen.initial(200, 6, 1, 2000);
     let mut writer = Writer::create(&path, m.accts.len() as u64)?;
     for (&hash, &(acct, ref slots)) in &m.accts {
-        writer.add_account(&AcctRec { hash, acct, storage_root: Model::storage_root(slots) })?;
+        writer.add_account(&AcctRec {
+            hash,
+            acct,
+            storage_root: Model::storage_root(slots),
+        })?;
         for (slot, value) in slots {
             writer.add_slot(&hash, slot, value)?;
         }
@@ -240,14 +81,14 @@ fn import_skipped_base_and_follow() -> Result<()> {
     let w = gen.block(&m, 65);
     m.apply(&w);
     let bad = tmp.path().join("bad");
-    assert!(matches!(Store::convert_firewood(&base, &[([0; 32], w.clone())], &bad), Err(Error::RootMismatch { .. })));
+    assert!(matches!(
+        Store::convert_firewood(&base, &[([0; 32], w.clone())], &bad),
+        Err(Error::RootMismatch { .. })
+    ));
     assert!(!bad.join("checkpoint.json").exists());
     Store::convert_firewood(&base, &[(m.state_root(true), w)], &dest)?;
     assert!(Store::convert_firewood(&base, &[], &dest).is_err());
-    let mut cfg = Config::existing(&dest)?;
-    cfg.roots_kept = 4;
-    cfg.epoch = 2;
-    cfg.section_max = 6;
+    let cfg = Config::existing(&dest)?;
     let mut s = Store::open(cfg.clone())?;
     assert_eq!(s.height(), 65);
     assert_eq!(s.root(), m.state_root(true));
@@ -257,8 +98,7 @@ fn import_skipped_base_and_follow() -> Result<()> {
         let root = m.state_root(true);
         let sp = s.spec(None, &w)?;
         assert_eq!(sp.root, root, "spec {n}");
-        assert_eq!(s.apply_final(&w, &[], Some(root))?, root, "final {n}");
-        s.settle(n - 2)?;
+        assert_eq!(s.publish_final(&w, Some(root), [n; 5], |_| Ok(()))?, root, "final {n}");
         if n % 10 == 0 {
             s.close()?;
             s = Store::open(cfg.clone())?;
@@ -280,116 +120,173 @@ fn import_skipped_base_and_follow() -> Result<()> {
 }
 
 #[test]
-fn final_scans_match_flat_base_plus_overlay() -> Result<()> {
+fn publication_precedes_sync_and_pins_exact_revision() -> Result<()> {
     let (_tmp, cfg) = fixture();
-    let mut fw = Store::open(cfg)?;
-    let mut model = Model::default();
+    let mut s = Store::open(cfg.clone())?;
+    assert!(Store::open(cfg.clone()).is_err());
+    let registry = s.finalized();
     let w = contract();
-    model.apply(&w);
-    fw.apply_block(&w)?;
-    let legacy = tempfile::tempdir()?;
-    let path = legacy.path().join("seed");
-    model.write_snapshot(&path, true, 2)?;
-    let cfg = Config::new(legacy.path().join("flat"));
-    crate::snapshot::import(&path, &cfg)?;
-    let mut flat = Store::open(cfg)?;
-    fn scan(s: &Store, m: &Model) -> Result<()> {
-        let mut slots = BTreeMap::new();
-        s.for_each_slot(&[], |a, k, v| {
-            assert!(slots.insert((*a, *k), *v).is_none());
-        })?;
-        let want = m.accts.iter().flat_map(|(a, (_, ss))| ss.iter().map(|(k, v)| ((*a, *k), *v))).collect::<BTreeMap<_, _>>();
-        assert_eq!(slots, want);
-        for (owner, (_, values)) in &m.accts {
-            let mut one = BTreeMap::new();
-            s.for_each_slot(owner, |a, k, v| {
-                assert_eq!(a, owner);
-                one.insert(*k, *v);
-            })?;
-            assert_eq!(&one, values);
-            let mut shard = BTreeMap::new();
-            s.for_each_slot(&owner[..1], |a, k, v| {
-                shard.insert((*a, *k), *v);
-            })?;
-            assert_eq!(shard, want.clone().into_iter().filter(|((a, _), _)| a[0] == owner[0]).collect());
-        }
-        let mut hashes = Vec::new();
-        s.for_each_code_hash(|h| hashes.push(*h))?;
-        hashes.sort();
-        assert_eq!(hashes, m.codes.keys().copied().collect::<Vec<_>>());
-        assert!(s.for_each_slot(&[0; 33], |_, _, _| unreachable!()).is_err());
+    let key = w.accounts[0].key;
+    let (hash, code) = &w.codes[0];
+    let mut m = Model::default();
+    m.apply(&w);
+    let proposal = s.spec(None, &w)?;
+    assert_eq!(proposal.root, m.state_root(true));
+    assert!(registry.latest().account_hashed(&key)?.is_none());
+    assert!(registry.get(2).is_none());
+    assert_eq!(s.at(Some(&proposal)).storage(&[1; 20], &[2; 32])?, [7; 32]);
+    assert!(s.publish_final(&w, Some([0; 32]), [2; 5], |_| panic!()).is_err());
+    let mut pinned = None;
+    s.publish_final(&w, Some(proposal.root), [2; 5], |v| {
+        assert_eq!(v.height(), 2);
+        assert_eq!(registry.latest().root(), proposal.root);
+        assert_eq!(fs::metadata(cfg.dir.join("code.delta"))?.len(), 0);
+        let read = registry.get(2).unwrap();
+        assert_eq!(read.code(hash)?.as_deref(), Some(code.as_slice()));
+        assert_eq!(read.account_hashed(&key)?, Some(m.accts[&key].0));
+        assert_eq!(read.storage_root_hashed(&key)?, Model::storage_root(&m.accts[&key].1));
+        pinned = Some(read);
         Ok(())
-    }
-
-    let mut update = block(3, AcctChange::None, false, &[(1, 0), (2, 4), (3, 3)]);
-    let mut other = contract();
-    other.accounts[0].key = keccak256(b"another owner");
-    update.accounts.extend(other.accounts);
-    update.codes = other.codes;
-    let wiped = block(4, AcctChange::None, true, &[(22, 11)]);
-    let deleted = block(5, AcctChange::Delete, false, &[]);
-    for change in [update, wiped, deleted] {
-        for s in [&mut fw, &mut flat] {
-            let head = s.spec(None, &change)?;
-            s.set_head(Some(Arc::new(head)));
-            scan(s, &model)?;
-            s.set_head(None);
-            s.apply_block(&change)?;
-        }
-        model.apply(&change);
-        assert_eq!(fw.root(), flat.root());
-        scan(&fw, &model)?;
-        scan(&flat, &model)?;
-    }
-    fw.close()?;
-    flat.close()
-}
-
-#[test]
-fn reopen_full_unsealed_section() -> Result<()> {
-    let (_tmp, mut cfg) = fixture();
-    cfg.archive = true;
-    // Simulate exit after the last append but before cutting the section.
-    cfg.section_max = 3;
-    let mut s = Store::open(cfg.clone())?;
-    s.apply_block_raw(&contract(), b"2")?;
-    s.apply_block_raw(&block(3, AcctChange::None, false, &[(1, 8)]), b"3")?;
+    })?;
+    let pinned = pinned.unwrap();
+    let wipe = block(3, AcctChange::None, true, &[(4, 3)]);
+    m.apply(&wipe);
+    s.publish_final(&wipe, Some(m.state_root(true)), [3; 5], |_| Ok(()))?;
+    assert_eq!(pinned.storage(&[1; 20], &[1; 32])?, [5; 32]);
+    assert_eq!(registry.latest().storage(&[1; 20], &[1; 32])?, [0; 32]);
+    assert_eq!(registry.latest().storage(&[1; 20], &[4; 32])?, [3; 32]);
+    assert!(registry.get(1).unwrap().code(hash)?.is_none());
+    let mut hashes = Vec::new();
+    pinned.for_each_code_hash(|h| {
+        hashes.push(*h);
+        Ok(())
+    })?;
+    assert_eq!(hashes, vec![*hash]);
+    let mut accounts = Vec::new();
+    pinned.for_each_account(&[], |a, _| {
+        accounts.push(*a);
+        Ok(())
+    })?;
+    assert_eq!(accounts, vec![key]);
+    let mut slots = Vec::new();
+    pinned.for_each_slot(&key, |a, k, v| {
+        assert_eq!(*a, key);
+        slots.push((*k, *v));
+        Ok(())
+    })?;
+    assert_eq!(slots.len(), 2);
+    assert!(slots.contains(&(keccak256(&[1; 32]), [5; 32])));
+    assert!(slots.contains(&(keccak256(&[2; 32]), [7; 32])));
+    assert!(wal::segments(&cfg.dir)?.is_empty());
+    drop(pinned);
+    drop(registry);
     s.close()?;
-    cfg.section_max = 2;
-    let mut s = Store::open(cfg.clone())?;
-    assert_eq!(s.index_jobs.len(), 1);
-    s.wait_index()?;
-    assert_eq!(s.archive_failures(), 0);
-    assert!(archive::index_sane(&cfg.dir.join(wal::seg_name(2))));
-    assert_eq!(archive::Archive::at(&s)?.block_raw(3)?, b"3");
+    let s = Store::open(cfg)?;
+    assert_eq!(s.height(), 3);
+    assert_eq!(s.root_at(2), Some(proposal.root));
+    assert!(s.finalized().get(2).is_none());
+    assert_eq!(s.code(hash)?.as_deref(), Some(code.as_slice()));
     s.close()
 }
 
 #[test]
-fn retirement_counts_changed_roots_across_sections() -> Result<()> {
-    let (_tmp, mut cfg) = fixture();
-    cfg.section_max = 2;
-    cfg.roots_kept = 2;
+fn repeated_root_restarts_at_latest_finalized_identity() -> Result<()> {
+    let (_tmp, cfg) = fixture();
     let mut s = Store::open(cfg.clone())?;
-    s.apply_block(&contract())?;
-    s.apply_block(&block(3, AcctChange::None, false, &[(1, 9)]))?;
-    s.settle(3)?;
-    s.cfg.section_max = 10_000;
-    let mut n = 3;
-    for k in 0..DISK_GAP.get() {
-        n += 1;
-        if k % 5 == 0 {
-            s.apply_block(&block(n, AcctChange::None, false, &[]))?;
-            n += 1;
-        }
-        assert_eq!(s.base_height(), 1);
-        s.apply_block(&block(n, AcctChange::None, false, &[(1, (k % 2 + 1) as u8)]))?;
-    }
-    assert_eq!(s.base_height(), 3);
-    assert!(!cfg.dir.join(wal::seg_name(2)).exists());
-    let tip = s.root();
+    let w = contract();
+    let root = s.publish_final(&w, None, [2; 5], |_| Ok(()))?;
+    let later = block(3, AcctChange::None, false, &[]);
+    s.publish_final(&later, Some(root), [3; 5], |_| Ok(()))?;
+    assert_eq!(s.finalized().get(2).unwrap().block_hash(), w.block_hash);
+    assert_eq!(s.finalized().latest().block_hash(), later.block_hash);
     s.close()?;
     let s = Store::open(cfg)?;
-    assert_eq!((s.height(), s.root(), s.replay.blocks), (n, tip, 0));
+    assert_eq!(s.clock(), Some([3; 5]));
+    assert_eq!(s.block_hash(), later.block_hash);
+    assert_eq!(s.height(), 3);
+    assert_eq!(s.root_at(2), Some(root));
+    s.close()
+}
+
+#[test]
+fn metadata_and_code_ahead_of_disk_after_interrupted_persistence() -> Result<()> {
+    let (_tmp, cfg) = fixture();
+    let path = cfg.dir.join("firewood/firewood.db");
+    let old = cfg.dir.join("original");
+    fs::copy(&path, &old)?;
+    let mut s = Store::open(cfg.clone())?;
+    let w = contract();
+    let root = s.publish_final(&w, None, [2; 5], |_| Ok(()))?;
+    s.close()?;
+    fs::copy(old, path)?;
+    for file in ["firewood.heads", "code.delta"] {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(cfg.dir.join(file))?
+            .write_all(b"partial")?;
+    }
+    let mut s = Store::open(cfg.clone())?;
+    assert_eq!(s.height(), 1);
+    assert_eq!(fs::metadata(cfg.dir.join("code.delta"))?.len(), 0);
+    assert_eq!(fs::metadata(cfg.dir.join("firewood.heads"))?.len(), 128);
+    assert!(s.code(&w.codes[0].0)?.is_none());
+    s.publish_final(&w, Some(root), [2; 5], |_| Ok(()))?;
+    s.close()?;
+    let s = Store::open(cfg)?;
+    assert_eq!(s.root(), root);
+    s.close()
+}
+
+#[test]
+fn failed_archive_barrier_stops_writer() -> Result<()> {
+    let (_tmp, cfg) = fixture();
+    let mut s = Store::open(cfg.clone())?;
+    let w = contract();
+    assert!(s.publish_final(&w, None, [2; 5], |_| corrupt("archive sync")).is_err());
+    assert!(s.publish_final(&w, None, [2; 5], |_| panic!()).is_err());
+    assert!(s.close().is_err());
+    let s = Store::open(cfg)?;
+    assert_eq!(s.height(), 1);
+    s.close()
+}
+
+#[test]
+fn interrupted_after_revision_eviction() -> Result<()> {
+    use std::process::Command;
+    const CHILD: &str = "ADN_STORE_CRASH_FIXTURE";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let mut s = Store::open(Config::existing(path)?)?;
+        let views = s.finalized();
+        let end = REVISIONS as u64 + 13;
+        for n in 2..=end {
+            let account = Account {
+                nonce: n,
+                balance: [0; 32],
+                code_hash: EMPTY_CODE,
+                multicoin: false,
+            };
+            let w = block(n, AcctChange::Set(account), false, &[]);
+            s.publish_final(&w, None, [n; 5], |_| Ok(()))?;
+        }
+        assert_eq!(views.oldest(), 14);
+        assert_eq!(views.get(14).unwrap().account(&[1; 20])?.unwrap().nonce, 14);
+        assert!(views.get(13).is_none());
+        // Skip the DB destructor, which would flush the entire pending queue.
+        std::process::exit(37);
+    }
+
+    let (_tmp, cfg) = fixture();
+    let status = Command::new(std::env::current_exe()?)
+        .env(CHILD, &cfg.dir)
+        .args(["--exact", "store::wood::tests::interrupted_after_revision_eviction"])
+        .status()?;
+    assert_eq!(status.code(), Some(37));
+    let s = Store::open(cfg)?;
+    let h = s.height();
+    assert!(h > 1);
+    assert_eq!(s.account(&[1; 20])?.unwrap().nonce, h);
+    assert_eq!(s.clock(), Some([h; 5]));
+    assert_eq!(s.block_hash(), keccak256(&h.to_be_bytes()));
+    assert!(s.finalized().get(h - 1).is_none());
     s.close()
 }

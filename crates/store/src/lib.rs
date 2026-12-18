@@ -1,27 +1,29 @@
-//! C-Chain current state in Firewood 9000 or a flat base. Both use the same
-//! recovery log and sealed history.
+//! Firewood 9000 state and immutable, finalized read views.
 
-pub mod archive;
-pub mod base;
-pub mod fold;
-pub mod frontier;
 pub mod keccak;
-pub mod knob;
-pub mod node;
 pub mod overlay;
 pub mod rlp;
-pub mod sim;
-pub mod simd;
-pub mod snapshot;
 pub mod spec;
 pub mod store;
-pub mod top;
-pub mod trie;
 pub mod types;
 pub mod wal;
 pub mod writes;
 
+// Offline conversion of legacy flat checkpoints only.
+#[cfg(feature = "dense-snapshots")]
+pub mod base;
+#[cfg(feature = "dense-snapshots")]
+pub mod frontier;
+#[cfg(any(test, feature = "dense-snapshots"))]
+pub mod knob;
+#[cfg(test)]
+pub mod node;
+#[cfg(test)]
+pub mod sim;
+#[cfg(test)]
+pub mod simd;
+
 pub use spec::{At, Spec};
-pub use store::{Config, Store};
+pub use store::{Config, Finalized, Store, View};
 pub use types::*;
 pub use writes::{AccountWrite, AcctChange, BlockWrites};

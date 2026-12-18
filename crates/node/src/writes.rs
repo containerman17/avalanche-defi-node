@@ -1,88 +1,104 @@
-//! The executor's block overlay (sae `Db::touched`) as the store's write set.
-
+//! Keep state key preimages until consensus decides the candidate's fate.
+use crate::base::Reads;
 use alloy_primitives::{keccak256, Address, U256};
-use anyhow::{bail, Result};
+use anyhow::{ensure, Context, Result};
 use sae::state::{Base, Db};
 use std::collections::{BTreeMap, HashSet};
-use store::{Account, AccountWrite, AcctChange, BlockWrites, EMPTY_CODE};
+use store::{Account, AccountWrite, AcctChange, BlockWrites, EMPTY_CODE, H256};
 
-/// What a block touched, by preimage (for the diff on a wrong root).
-#[derive(Clone, Debug, Default)]
-pub struct Touched {
-    pub height: u64,
-    pub accounts: Vec<Address>,
-    /// each touched account's value before the block (`accounts` order): the undo of the block
-    pub pre_accts: Vec<Option<Account>>,
-    pub slots: Vec<(Address, U256)>,
-    /// the block's write set (as the store applies it), for hooks that keep recent blocks
-    pub writes: Option<std::sync::Arc<BlockWrites>>,
-    /// the block's change sets per tx (`sae::run::execute_recorded`: set 0 = block-level writes,
-    /// 1 + i = tx i, then the atomic ops), live layers only and only under `LCfg::record_txs`
-    pub tx_sets: Option<std::sync::Arc<Vec<sae::state::Change>>>,
-    /// gas used per tx (with `tx_sets`)
-    pub tx_gas: Vec<u64>,
-    /// (base fee, parent time) the block ran with (with `tx_sets`): a tx re-run on this block's
-    /// states uses the same executor inputs
-    pub tx_env: Option<(u64, u64)>,
+pub struct Keys {
+    pub address: store::Address,
+    pub slots: Vec<H256>,
 }
 
-/// Builds block `height`'s write set. `store` is the state before the block.
-///
-/// The multicoin flag comes from the overlay (`touched()`): it is sticky, and a delete
-/// and re-creation inside one block clears it.
-pub fn build<B: Base, R: crate::base::Reads + ?Sized>(db: &Db<B>, store: &R, height: u64, block_hash: [u8; 32]) -> Result<(BlockWrites, Touched)> {
-    let (accts, wiped, slots) = db.touched();
-    let wiped: HashSet<Address> = wiped.into_iter().collect();
+pub struct Delta {
+    pub writes: BlockWrites,
+    /// Same order as writes.accounts and each AccountWrite's slots.
+    pub keys: Vec<Keys>,
+    /// A client may be cold even when the code is already stored locally.
+    pub deployed: BTreeMap<H256, Vec<u8>>,
+}
+
+pub fn build<B: Base>(
+    db: &Db<B>,
+    parent: &impl Reads,
+    height: u64,
+    block_hash: H256,
+) -> Result<Delta> {
+    let (mut accounts, wiped, slots) = db.touched();
+    let wiped: HashSet<_> = wiped.into_iter().collect();
     let mut by: BTreeMap<Address, Vec<(U256, U256)>> = BTreeMap::new();
-    for (a, k, v) in &slots {
-        by.entry(*a).or_default().push((*k, *v));
+    for (a, k, v) in slots {
+        by.entry(a).or_default().push((k, v));
     }
-    let mut w = BlockWrites { height, block_hash, accounts: Vec::with_capacity(accts.len()), codes: Vec::new() };
-    let mut t = Touched { height, ..Default::default() };
-    let mut seen = HashSet::new();
-    for (a, info) in &accts {
-        seen.insert(*a);
-        t.accounts.push(*a);
-        let prev = store.account(&a.0 .0)?;
-        t.pre_accts.push(prev);
-        let mut aw = AccountWrite::by_addr(&a.0 .0, AcctChange::None);
-        match info {
-            None => {
-                if prev.is_none() {
-                    continue; // never existed: nothing to delete
-                }
-                aw.change = AcctChange::Delete;
+    accounts.sort_unstable_by_key(|(a, _)| *a);
+    let mut writes = BlockWrites {
+        height,
+        block_hash,
+        ..Default::default()
+    };
+    let mut keys = Vec::new();
+    let mut deployed = BTreeMap::new();
+    for (a, info) in accounts {
+        let address = a.0 .0;
+        let prev = parent.account(&address)?;
+        let mut slots = by.remove(&a).unwrap_or_default();
+        let mut preimages = Keys {
+            address,
+            slots: Vec::with_capacity(slots.len()),
+        };
+        let mut aw = AccountWrite::by_addr(&address, AcctChange::None);
+        if let Some((i, multicoin)) = info {
+            let account = Account {
+                nonce: i.nonce,
+                balance: i.balance.to_be_bytes(),
+                code_hash: i.code_hash.0,
+                multicoin,
+            };
+            if prev != Some(account) {
+                aw.change = AcctChange::Set(account);
             }
-            Some((i, multicoin)) => {
-                let acc = Account { nonce: i.nonce, balance: i.balance.to_be_bytes::<32>(), code_hash: i.code_hash.0, multicoin: *multicoin };
-                if prev != Some(acc) {
-                    aw.change = AcctChange::Set(acc);
-                }
-                aw.wipe_storage = wiped.contains(a) && prev.is_some();
-                if acc.code_hash != EMPTY_CODE && store.code(&acc.code_hash)?.is_none() && !w.codes.iter().any(|(h, _)| *h == acc.code_hash) {
-                    let Some(c) = db.code_of(i.code_hash) else { bail!("block {height}: no code for {a} ({})", i.code_hash) };
-                    let c = c.original_bytes().to_vec();
-                    if keccak256(&c) != i.code_hash {
-                        bail!("block {height}: code of {a} does not hash to its code hash");
-                    }
-                    w.codes.push((acc.code_hash, c));
-                }
-                for (k, v) in by.get(a).into_iter().flatten() {
-                    aw.set_slot(&k.to_be_bytes::<32>(), v.to_be_bytes::<32>());
-                    t.slots.push((*a, *k));
-                }
+            aw.wipe_storage = wiped.contains(&a) && prev.is_some();
+            let hash = account.code_hash;
+            if hash != EMPTY_CODE
+                && (aw.wipe_storage || prev.map(|p| p.code_hash) != Some(hash))
+                && !deployed.contains_key(&hash)
+            {
+                let code = if let Some(known) = parent.code(&hash)? {
+                    known.to_vec()
+                } else {
+                    let bytes = db
+                        .code_of(i.code_hash)
+                        .with_context(|| format!("block {height}: missing code for {a}"))?
+                        .original_bytes()
+                        .to_vec();
+                    ensure!(
+                        keccak256(&bytes) == i.code_hash,
+                        "block {height}: invalid code for {a}"
+                    );
+                    writes.codes.push((hash, bytes.clone()));
+                    bytes
+                };
+                deployed.insert(hash, code);
             }
+            slots.sort_unstable_by_key(|(k, _)| *k);
+            for (k, v) in slots {
+                let slot = k.to_be_bytes::<32>();
+                aw.set_slot(&slot, v.to_be_bytes());
+                preimages.slots.push(slot);
+            }
+        } else if prev.is_some() {
+            aw.change = AcctChange::Delete;
         }
-        if aw.change == AcctChange::None && !aw.wipe_storage && aw.slots.is_empty() {
-            continue;
+        if aw.change != AcctChange::None || aw.wipe_storage || !aw.slots.is_empty() {
+            keys.push(preimages);
+            writes.accounts.push(aw);
         }
-        w.accounts.push(aw);
     }
-    for (a, s) in &by {
-        if !seen.contains(a) {
-            bail!("block {height}: slots written for {a} without an account entry ({} slots)", s.len());
-        }
-    }
-    t.writes = Some(std::sync::Arc::new(w.clone()));
-    Ok((w, t))
+    ensure!(by.is_empty(), "block {height}: storage without account");
+    Ok(Delta {
+        writes,
+        keys,
+        deployed,
+    })
 }

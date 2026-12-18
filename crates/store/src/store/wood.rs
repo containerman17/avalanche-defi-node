@@ -1,30 +1,30 @@
-//! Firewood 9000 holds current state only. The normal node WAL owns history and recovery.
+//! Firewood current state and finalized revision publication.
 
 mod checkpoint;
 mod code;
 #[cfg(feature = "dense-snapshots")]
 mod import;
 
-use super::{Backend, Config, Store};
-use crate::archive;
+use super::{Config, Store};
+mod view;
 use crate::overlay::{AcctState, OvAcct, Overlay};
 use crate::types::*;
-use crate::wal::{self, Wal};
+use crate::wal;
 use crate::{AcctChange, BlockWrites};
 use alloy_rlp::{Decodable, Header};
-use checkpoint::Block;
 pub(super) use checkpoint::Seed;
+use checkpoint::{Block, Head};
 use code::Codes;
 use firewood::api::{ArcDynDbView, DynDb, OwnedBatch};
 use firewood::db::{BatchOp, DbConfig};
 use firewood::manager::{CacheReadStrategy, RevisionManagerConfig};
 use firewood_storage::NodeHashAlgorithm::Ethereum;
-use std::collections::{BTreeMap, VecDeque};
+pub use view::{Finalized, View};
+
 use std::fs::{self, File};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
-use std::time::Instant;
 
 impl From<firewood::api::Error> for Error {
     fn from(e: firewood::api::Error) -> Self {
@@ -66,7 +66,15 @@ fn decode_account(mut buf: &[u8]) -> Result<(Account, H256)> {
     if !fields.is_empty() || !buf.is_empty() {
         return corrupt("trailing bytes in Firewood account");
     }
-    Ok((Account { nonce, balance, code_hash, multicoin }, root))
+    Ok((
+        Account {
+            nonce,
+            balance,
+            code_hash,
+            multicoin,
+        },
+        root,
+    ))
 }
 
 fn slot_key(a: &H256, s: &H256) -> [u8; 64] {
@@ -77,10 +85,9 @@ fn slot_key(a: &H256, s: &H256) -> [u8; 64] {
 }
 
 fn root(hash: Option<firewood::TrieHash>) -> Result<H256> {
-    hash.map(Into::into).ok_or_else(|| Error::Corrupt("missing Ethereum trie root".into()))
+    hash.map(Into::into)
+        .ok_or_else(|| Error::Corrupt("missing Ethereum trie root".into()))
 }
-
-type BlockLog<'a> = (&'a mut Wal, &'a [u8], Option<&'a mut Vec<u8>>);
 
 // AvalancheGo v1.15.5 uses the C-Chain commit interval as the maximum disk lag.
 // Firewood wakes its writer halfway through the gap.
@@ -90,12 +97,13 @@ const REVISIONS: usize = DISK_GAP.get() as usize + 1;
 pub(crate) struct Wood {
     view: ArcDynDbView,
     db: Box<dyn DynDb>,
-    codes: Codes,
+    codes: Arc<Codes>,
+    finalized: Finalized,
+    heads: File,
+    head: Head,
     seed: Block,
-    // Front is the oldest possible on-disk state. Equal-root commits consume no permits.
-    revisions: VecDeque<u64>,
-    sealed: VecDeque<Block>,
-    _lock: File,
+    failed: bool,
+    _lock: Arc<File>,
 }
 
 impl Wood {
@@ -134,44 +142,10 @@ impl Wood {
         if let Some(c) = ov.and_then(|o| o.codes.get(h)) {
             return Ok(Some(c.clone()));
         }
-        self.codes.get(h)
+        self.codes.get(h, self.head.block.delta_len)
     }
 
-    pub(super) fn code_hashes(&self) -> impl Iterator<Item = &H256> {
-        self.codes.hashes()
-    }
-
-    pub(super) fn for_each_slot(&self, prefix: &[u8], mut visit: impl FnMut(&H256, &H256, &H256)) -> Result<()> {
-        let mut first = [0; 32];
-        first[..prefix.len()].copy_from_slice(prefix);
-        for kv in self.view.iter_option(Some(&first))? {
-            let (key, value) = kv.map_err(|e| Error::Corrupt(format!("Firewood storage scan: {e}")))?;
-            if !key.starts_with(prefix) {
-                break;
-            }
-            match key.len() {
-                32 => continue, // account
-                64 => visit(key[..32].try_into().unwrap(), key[32..].try_into().unwrap(), &decode_slot(&value)?),
-                _ => return corrupt("Firewood storage key length"),
-            }
-        }
-        Ok(())
-    }
-
-    // A wipe must also archive every nonzero slot it removes.
-    fn wiped(&self, a: &H256, e: &OvAcct) -> Result<Vec<(H256, H256)>> {
-        let mut slots = BTreeMap::new();
-        if !e.wiped {
-            self.for_each_slot(a, |_, k, v| {
-                slots.insert(*k, *v);
-            })?;
-        }
-        slots.extend(e.slots.iter().map(|(k, v)| (*k, *v)));
-        Ok(slots.into_iter().filter(|(_, v)| *v != [0; 32]).collect())
-    }
-
-    // Staging in write order preserves the first old value even for repeated keys.
-    fn stage(&self, ov: &mut Overlay, w: &BlockWrites, mut olds: Option<&mut Vec<u8>>) -> Result<()> {
+    fn stage(ov: &mut Overlay, w: &BlockWrites) -> Result<()> {
         for (hash, bytes) in &w.codes {
             code::check(hash, bytes)?;
             ov.codes.entry(*hash).or_insert_with(|| Arc::from(&bytes[..]));
@@ -179,15 +153,6 @@ impl Wood {
         for a in &w.accounts {
             let e = ov.accts.entry(a.key).or_default();
             let wipe = a.wipe_storage || a.change == AcctChange::Delete;
-            if let Some(out) = olds.as_deref_mut() {
-                if a.change == AcctChange::None {
-                    out.push(0);
-                } else {
-                    archive::put_account(out, self.account(Some(e), &a.key)?);
-                }
-                let gone = if wipe { self.wiped(&a.key, e)? } else { Vec::new() };
-                archive::put_wiped(out, &gone);
-            }
             if wipe {
                 e.wiped = true;
                 e.slots.clear();
@@ -202,26 +167,25 @@ impl Wood {
                 AcctChange::None => {}
             }
             for (k, v) in &a.slots {
-                if let Some(out) = olds.as_deref_mut() {
-                    out.extend(self.slot(Some(e), &a.key, k)?);
-                }
                 e.slots.insert(*k, *v);
             }
         }
         Ok(())
     }
 
-    fn batch(&self, ov: &Overlay) -> Result<OwnedBatch> {
+    fn batch(view: &ArcDynDbView, ov: &Overlay) -> Result<OwnedBatch> {
         let mut batch = Vec::with_capacity(ov.accts.len());
         for (k, e) in &ov.accts {
             if e.wiped {
-                batch.push(BatchOp::DeleteRange { prefix: Box::<[u8]>::from(k.as_slice()) });
+                batch.push(BatchOp::DeleteRange {
+                    prefix: Box::<[u8]>::from(k.as_slice()),
+                });
             }
             let acct = match e.state {
                 AcctState::Deleted => continue,
                 AcctState::Set(a) => Some(a),
                 AcctState::Untouched => {
-                    let old = self.account(None, k)?;
+                    let old = view.val(k)?.as_deref().map(decode_account).transpose()?.map(|x| x.0);
                     if old.is_none() && !e.slots.is_empty() {
                         return Err(Error::Invalid("storage write without an account".into()));
                     }
@@ -232,7 +196,10 @@ impl Wood {
                 let mut bytes = Vec::with_capacity(112);
                 // Ethereum mode recomputes this RLP field from the storage subtree.
                 account_leaf(&mut bytes, &a, &EMPTY_ROOT, true);
-                batch.push(BatchOp::Put { key: k.as_slice().into(), value: bytes.into_boxed_slice() });
+                batch.push(BatchOp::Put {
+                    key: k.as_slice().into(),
+                    value: bytes.into_boxed_slice(),
+                });
             }
             for (slot, value) in &e.slots {
                 let key: Box<[u8]> = Box::new(slot_key(k, slot));
@@ -241,65 +208,115 @@ impl Wood {
                 } else {
                     let mut bytes = Vec::with_capacity(33);
                     storage_leaf(&mut bytes, value);
-                    batch.push(BatchOp::Put { key, value: bytes.into_boxed_slice() });
+                    batch.push(BatchOp::Put {
+                        key,
+                        value: bytes.into_boxed_slice(),
+                    });
                 }
             }
         }
         Ok(batch.into_boxed_slice())
     }
 
-    pub(crate) fn speculate(&self, ov: &mut Overlay, w: &BlockWrites, rooted: bool) -> Result<H256> {
-        self.stage(ov, w, None)?;
-        if !rooted {
-            return Ok([0; 32]);
-        }
+    pub(crate) fn speculate(&self, ov: &mut Overlay, w: &BlockWrites) -> Result<H256> {
+        Self::stage(ov, w)?;
         // A proposal borrows its DB. Only the cumulative writes and hashes escape the read lock.
-        let proposal = self.db.propose(self.batch(ov)?)?;
+        let proposal = self.db.propose(Self::batch(&self.view, ov)?)?;
         for a in &w.accounts {
             if a.wipe_storage || !a.slots.is_empty() {
-                let r = proposal.val(&a.key)?.as_deref().map(decode_account).transpose()?.map_or(EMPTY_ROOT, |(_, r)| r);
+                let r = proposal
+                    .val(&a.key)?
+                    .as_deref()
+                    .map(decode_account)
+                    .transpose()?
+                    .map_or(EMPTY_ROOT, |(_, r)| r);
                 ov.accts.get_mut(&a.key).unwrap().sroot = Some((r, 0));
             }
         }
         root(proposal.root_hash())
     }
 
-    fn apply(&mut self, w: &BlockWrites, log: Option<BlockLog<'_>>, expected: Option<H256>) -> Result<H256> {
-        let mut log = log;
+    fn apply(
+        &mut self,
+        w: &BlockWrites,
+        expected: Option<H256>,
+        clock: Option<[u64; 5]>,
+        on_visible: impl FnOnce(&View) -> Result<()>,
+    ) -> Result<H256> {
+        if self.failed {
+            return corrupt("Firewood writer stopped after a persistence error");
+        }
+        if w.height != self.head.block.height + 1 || w.block_hash == [0; 32] {
+            return Err(Error::Invalid(format!(
+                "invalid block {} after {}",
+                w.height, self.head.block.height
+            )));
+        }
         let mut ov = Overlay::default();
-        self.stage(&mut ov, w, log.as_mut().and_then(|(_, _, olds)| olds.as_deref_mut()))?;
-        let proposal = self.db.propose(self.batch(&ov)?)?;
+        Self::stage(&mut ov, w)?;
+        for a in ov.accts.values() {
+            if let AcctState::Set(a) = a.state {
+                if !ov.codes.contains_key(&a.code_hash) && !self.codes.contains(&a.code_hash) {
+                    return corrupt(format!("missing code for account in block {}", w.height));
+                }
+            }
+        }
+        let proposal = self.db.propose(Self::batch(&self.view, &ov)?)?;
         let got = root(proposal.root_hash())?;
         if let Some(want) = expected {
             if got != want {
-                return Err(Error::RootMismatch { what: format!("Firewood proposal at {}", w.height), want, got });
+                return Err(Error::RootMismatch {
+                    what: format!("Firewood proposal at {}", w.height),
+                    want,
+                    got,
+                });
             }
         }
-        self.codes.insert(&w.codes)?;
-        if let Some((wal, raw, olds)) = log {
-            if let Some(olds) = olds {
-                wal.append_v2(&got, w, olds, raw)?;
-            } else {
-                wal.append(&got, w)?;
-            }
-            // Firewood may publish the new root as soon as commit starts.
-            wal.sync_wait(w.height)?;
-        }
-        let previous = root(self.view.root_hash())?;
+        ov.codes.retain(|h, _| !self.codes.contains(h));
+        let mut view = View {
+            block: Block {
+                height: w.height,
+                hash: w.block_hash,
+                root: got,
+                delta_len: self.head.block.delta_len,
+            },
+            trie: proposal.view(),
+            pending: Arc::new(ov.codes),
+            codes: self.codes.clone(),
+            _lock: self._lock.clone(),
+        };
+        // Once the reader has seen this block, any error is fatal. Do not
+        // publish a replacement or let Firewood outrun the archive or code.
+        self.failed = true;
+        self.finalized.publish(view.clone());
+        on_visible(&view)?;
+        view.block.delta_len = self.codes.append(&view.pending, view.block.delta_len)?;
+        let head = Head {
+            block: view.block,
+            clock,
+        };
+        head.write(&mut self.heads)?;
+        self.heads.sync_data()?;
         proposal.commit()?;
-        if previous != got {
-            if self.revisions.len() == REVISIONS {
-                self.revisions.pop_front();
-            }
-            self.revisions.push_back(w.height);
+        if self.head.block.root != got {
             self.view = self.db.revision(got.into())?;
         }
+        self.head = head;
+        view.trie = self.view.clone();
+        view.pending = Arc::default();
+        self.finalized.committed(view);
+        self.failed = false;
         Ok(got)
     }
 
-    pub(super) fn close(self) -> Result<()> {
+    pub(super) fn close(self, file: &File) -> Result<()> {
         drop(self.view);
+        drop(self.finalized);
         self.db.close()?;
+        file.sync_all()?;
+        if self.failed {
+            return corrupt("closed after Firewood publication failed");
+        }
         Ok(())
     }
 }
@@ -308,24 +325,21 @@ impl Store {
     pub(super) fn open_firewood(cfg: Config) -> Result<Self> {
         let dir = &cfg.dir;
         let seed = Seed::read(dir)?;
-        if cfg.network_id != seed.network_id || !cfg.five_fields {
-            return Err(Error::Invalid("Firewood checkpoint network or account format".into()));
+        if cfg.network_id != seed.network_id {
+            return Err(Error::Invalid("incompatible Firewood seed network".into()));
         }
         let files = dir.join("firewood");
         let meta = fs::symlink_metadata(files.join("firewood.db"))?;
         if !meta.is_file() || meta.nlink() != 1 || meta.permissions().readonly() || files.is_symlink() || dir.is_symlink() {
             return Err(Error::Invalid("Firewood requires a writable private copy".into()));
         }
-        let lock = File::open(dir)?;
-        lock.try_lock().map_err(|e| Error::Invalid(format!("lock Firewood directory: {e}")))?;
-        let anchor = Block::load(dir, seed.block.height)?;
-        let segs = wal::segments(dir)?;
-        if anchor.is_none() && !segs.is_empty() {
-            return corrupt("Firewood WAL without a recovery anchor");
-        }
-        let base = anchor.unwrap_or(seed.block);
-        if base.height < seed.block.height || (base.height == seed.block.height && base != seed.block) {
-            return corrupt("Firewood anchor differs from checkpoint");
+        let lock = Arc::new(File::open(dir)?);
+        lock.try_lock()
+            .map_err(|e| Error::Invalid(format!("lock Firewood directory: {e}")))?;
+        if dir.join("firewood.anchor").try_exists()? || !wal::segments(dir)?.is_empty() {
+            return Err(Error::Invalid(
+                "legacy WAL directory: restore a clean Firewood checkpoint".into(),
+            ));
         }
         let manager = RevisionManagerConfig::builder()
             .max_revisions(REVISIONS)
@@ -333,166 +347,78 @@ impl Store {
             .node_cache_memory_limit(NonZeroUsize::new(512 << 20).unwrap())
             .cache_read_strategy(CacheReadStrategy::All)
             .build();
-        let db = firewood::open(files, Ethereum, DbConfig::builder().create_if_missing(false).manager(manager).build())?;
+        let db = firewood::open(
+            files,
+            Ethereum,
+            DbConfig::builder().create_if_missing(false).manager(manager).build(),
+        )?;
         let disk = root(db.root_hash())?;
-        if anchor.is_none() && disk != seed.block.root {
-            return Err(Error::RootMismatch { what: "Firewood checkpoint".into(), want: seed.block.root, got: disk });
-        }
-        let codes = Codes::open(dir, seed.code_bytes, anchor.is_none())?;
-        if anchor.is_none() && codes.len > 0 {
-            return corrupt("Firewood code.delta without a recovery anchor");
-        }
-        if codes.len < base.delta_len {
-            return corrupt("code.delta shorter than recovery anchor");
-        }
-        let mut delta_len = base.delta_len;
-        if anchor.is_none() {
-            base.save(dir)?;
-        }
+        let recent = checkpoint::recover(dir, seed.block, disk)?;
+        let head = *recent.back().unwrap();
+        let block = head.block;
+        let codes = Arc::new(Codes::open(dir, seed.code_bytes, block.delta_len)?);
+        let view = db.revision(disk.into())?;
+        let finalized = Finalized::new(View {
+            block,
+            trie: view.clone(),
+            codes: codes.clone(),
+            pending: Arc::default(),
+            _lock: lock.clone(),
+        });
+        let heads = checkpoint::replace(dir, &recent)?;
         let fw = Wood {
-            view: db.revision(disk.into())?,
             db,
+            head,
+            heads,
             codes,
+            view,
+            finalized,
             seed: seed.block,
-            revisions: VecDeque::new(),
-            sealed: VecDeque::new(),
+            failed: false,
             _lock: lock,
         };
-        let empty = super::CutTrie { depth: 0, pos: vec![crate::node::Pos::EMPTY], memo: Default::default() };
-        let mut s = Store::init(cfg, Backend::Firewood(Box::new(fw)), base.height, base.hash, base.root, empty, Default::default());
-        let t = Instant::now();
-        let mut matched = (base.root == disk).then_some(base.height);
-        let mut last_good = None;
-        let mut sealed = VecDeque::new();
-        let mut read_s = 0.;
-        for (i, (first, path)) in segs.iter().enumerate() {
-            if *first <= base.height {
-                continue;
-            }
-            if *first != s.height + 1 {
-                return corrupt(format!("Firewood log section {first} after block {}", s.height));
-            }
-            let last = i + 1 == segs.len();
-            let end = wal::scan_segment_timed(path, last, &mut read_s, |r, w| {
-                if w.height != s.height + 1 {
-                    return corrupt(format!("Firewood log block {} after {}", w.height, s.height));
-                }
-                s.wood().unwrap().codes.verify(&w.codes, &mut delta_len)?;
-                if r == disk {
-                    matched = Some(w.height);
-                }
-                s.height = w.height;
-                s.block_hash = w.block_hash;
-                s.push_root(w.height, r);
-                Ok(())
-            })?;
-            if last {
-                last_good = Some((path, *first, end));
-            } else {
-                sealed.push_back(Block { height: s.height, hash: s.block_hash, root: s.root(), delta_len });
-            }
-        }
-        let matched = matched.ok_or_else(|| Error::Corrupt(format!("Firewood root {} absent from anchor and WAL", hex(&disk))))?;
-        let Backend::Firewood(fw) = &mut s.backend else { unreachable!() };
-        fw.codes.recover(delta_len)?;
-        fw.revisions.push_back(matched);
-        fw.sealed = sealed;
-        // Only replay the suffix after the newest occurrence of the on-disk root.
-        if matched < s.height {
-            for (i, (first, path)) in segs.iter().enumerate() {
-                if *first <= base.height || segs.get(i + 1).is_some_and(|(n, _)| *n <= matched + 1) {
-                    continue;
-                }
-                wal::scan_segment(path, i + 1 == segs.len(), |r, w| {
-                    if w.height > matched {
-                        fw.apply(&w, None, Some(r))?;
-                    }
-                    Ok(())
-                })?;
-            }
-        }
-        s.replay.blocks = s.height - matched;
-        s.stats.blocks = s.replay.blocks;
-        s.replay.root_updates = s.replay.blocks;
-        s.replay.total_s = t.elapsed().as_secs_f64();
-        s.replay.read_s = read_s;
-        s.wal = Some(match last_good {
-            Some((path, first, good)) => Wal::reopen(path, first, good, s.height)?,
-            None => Wal::create(&s.cfg.dir, s.height + 1)?,
-        });
-        s.count_sealed()?;
-        if s.cfg.archive {
-            s.cfg.archive = false;
-            s.set_archive(true)?;
-        }
-        Ok(s)
+        let base_height = recent.front().unwrap().block.height;
+        let roots = recent.into_iter().map(|h| (h.block.height, h.block.root)).collect();
+        Ok(Self {
+            cfg,
+            fw,
+            height: block.height,
+            block_hash: block.hash,
+            base_height,
+            roots,
+        })
     }
 
-    /// A fresh checkpoint must be settled by an accepted descendant before execution.
     pub fn firewood_checkpoint(&self) -> bool {
-        self.wood().is_some_and(|f| self.height == f.seed.height)
+        self.height == self.fw.seed.height
     }
 
-    pub(super) fn apply_firewood(&mut self, w: &BlockWrites, raw: &[u8], expected: Option<H256>) -> Result<H256> {
-        if w.height != self.height + 1 {
-            return Err(Error::Invalid(format!("block {} after {}", w.height, self.height)));
-        }
-        let Backend::Firewood(fw) = &mut self.backend else { unreachable!() };
-        let wal = self.wal.as_mut().unwrap();
-        self.olds.clear();
-        let root = fw.apply(w, Some((wal, raw, self.cfg.archive.then_some(&mut self.olds))), expected)?;
-        let count = w.height + 1 - wal.first;
+    /// Time, fraction, excess, target exponent, minimum price exponent after H.
+    pub fn clock(&self) -> Option<[u64; 5]> {
+        self.fw.head.clock
+    }
+
+    pub fn finalized(&self) -> Finalized {
+        self.fw.finalized.clone()
+    }
+
+    /// The callback can notify readers immediately. Its successful return
+    /// certifies that any external archive is durable through this height.
+    pub fn publish_final(
+        &mut self,
+        w: &BlockWrites,
+        expected: Option<H256>,
+        clock: [u64; 5],
+        on_visible: impl FnOnce(&View) -> Result<()>,
+    ) -> Result<H256> {
+        let root = self.fw.apply(w, expected, Some(clock), on_visible)?;
         self.height = w.height;
         self.block_hash = w.block_hash;
-        self.push_root(w.height, root);
-        self.stats.blocks += 1;
-        self.head_time = self.next_time.take().filter(|x| x.0 == w.height).map(|x| x.1);
-        let cut = self.cfg.section_every;
-        if self.height.is_multiple_of(self.cfg.epoch) && (count >= self.cfg.section_max || (cut != 0 && count >= cut)) {
-            self.cut()?;
+        self.roots.push_back((w.height, root));
+        if self.roots.len() > REVISIONS {
+            self.roots.pop_front();
         }
-        self.checkpoint_firewood()?;
         Ok(root)
-    }
-
-    pub(super) fn seal_firewood(&mut self) {
-        let root = self.root();
-        if let Backend::Firewood(fw) = &mut self.backend {
-            fw.sealed.push_back(Block { height: self.height, hash: self.block_hash, root, delta_len: fw.codes.len });
-        }
-    }
-
-    pub(super) fn checkpoint_firewood(&mut self) -> Result<()> {
-        let Backend::Firewood(fw) = &mut self.backend else { unreachable!() };
-        let safe = self.settled.min(fw.revisions[0]);
-        let Some(block) = fw.sealed.iter().rev().find(|b| b.height <= safe).copied() else { return Ok(()) };
-        let dir = &self.cfg.dir;
-        block.save(dir)?;
-        self.base_height = block.height;
-        self.sealed.retain(|(h, _)| *h > block.height);
-        fw.sealed.retain(|b| b.height > block.height);
-        if self.cfg.archive {
-            // Moves can cross filesystems. Wait for the side indexes off the execution thread.
-            let prior = std::mem::take(&mut self.index_jobs);
-            let (dir, adir, failed) = (dir.clone(), self.cfg.archive_dir.clone(), self.archive_failed.clone());
-            let (time, keep, clock) = (self.head_time, self.cfg.keep_s, self.cfg.time_of.clone());
-            self.index_jobs.push(std::thread::spawn(move || {
-                let indexed = Self::finish_index(prior);
-                if let Some(ad) = &adir {
-                    super::move_sections(&failed, &dir, ad, block.height);
-                }
-                super::trim_sections(&failed, &dir, adir.as_deref(), block.height, time, keep, &clock);
-                indexed
-            }));
-        } else {
-            for (first, path) in wal::segments(dir)? {
-                if first <= block.height && wal::first_is_v1(&path)? {
-                    fs::remove_file(path)?;
-                }
-            }
-            wal::sync_dir(dir)?;
-        }
-        Ok(())
     }
 }
 

@@ -1,0 +1,17 @@
+[package]
+name = "adn-history"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE.md"
+repository = "https://github.com/containerman17/avalanche-defi-node"
+
+[dependencies]
+anyhow = "1"
+fjall = "=3.1.13"
+keccak-asm = "0.1"
+memchr = "2"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"

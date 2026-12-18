@@ -18,7 +18,7 @@ pub fn gossip_entry(raw: &[u8]) -> Option<Vec<u8>> {
         raw
     };
     let (len, hl) = rlp_list_len(body)?;
-    if hl + len != body.len() {
+    if hl.checked_add(len)? != body.len() {
         return None;
     }
     if first >= 0x80 {
@@ -84,4 +84,29 @@ pub fn app_bytes(entries: &[Vec<u8>]) -> Vec<u8> {
 /// keccak256(raw), the tx hash.
 pub fn tx_hash(raw: &[u8]) -> [u8; 32] {
     alloy_primitives::keccak256(raw).0
+}
+
+pub(crate) fn checked_batch(chain: avanet::Id, raws: &[&[u8]]) -> anyhow::Result<Vec<u8>> {
+    use crate::network::Network;
+    use alloy_primitives::U256;
+    use anyhow::{anyhow, ensure};
+    const HALF_ORDER: U256 = U256::from_be_bytes(alloy_primitives::hex!("7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0"));
+    let expected = match Network::of_chain(&chain).ok_or_else(|| anyhow!("unknown C-Chain"))? {
+        Network::Fuji => 43113,
+        Network::Mainnet => 43114,
+    };
+    ensure!(!raws.is_empty(), "empty transaction batch");
+    // Leave space for the chain ID, protobuf envelopes and protocol prefix.
+    let mut remaining = avanet::proto::MAX_MESSAGE_SIZE - 64;
+    let mut entries = Vec::new();
+    for (i, &raw) in raws.iter().enumerate() {
+        ensure!(raw.len() <= remaining, "transaction batch too large");
+        let entry = gossip_entry(raw).ok_or_else(|| anyhow!("transaction {i}: invalid envelope"))?;
+        remaining = remaining.checked_sub(entry.len() + 4).ok_or_else(|| anyhow!("transaction batch too large"))?;
+        let tx = block::eth::decode_tx(raw.to_vec().into()).map_err(|e| anyhow!("transaction {i}: {e}"))?;
+        ensure!(tx.chain_id == Some(expected), "transaction {i}: expected chain ID {expected}");
+        ensure!(tx.s <= HALF_ORDER && block::recover(&tx).is_some(), "transaction {i}: invalid signature");
+        entries.push(entry);
+    }
+    Ok(app_bytes(&entries))
 }

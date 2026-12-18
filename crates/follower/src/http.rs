@@ -47,7 +47,7 @@ pub struct Metrics {
     pub connected_weight: u64,
     pub peers_up_validators: u64,
     pub peers_up_other: u64,
-    /// the validators we have an up connection to (the fan-out of [`crate::TxOut::send_txs_all`])
+    /// the validators we have an up connection to
     pub validators_up: Vec<avanet::NodeId>,
     pub counters: Counters,
     pub net: avanet::Stats,

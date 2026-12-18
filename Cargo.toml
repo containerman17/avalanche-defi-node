@@ -20,6 +20,13 @@ required-features = ["dense-snapshots"]
 dense-snapshots = ["store/dense-snapshots"]
 
 [dependencies]
+history = { package = "adn-history", path = "crates/history" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["parsing", "macros"] }
+tempfile = "3"
+sha2 = "0.10"
+ureq = { version = "2", features = ["json"] }
 avanet = { package = "adn-avanet", path = "crates/avanet" }
 pchain = { package = "adn-pchain", path = "crates/pchain" }
 snowman = { package = "adn-snowman", path = "crates/snowman" }
@@ -48,3 +55,7 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+[dev-dependencies]
+firewood = { git = "https://github.com/slippage-samurai/firewood", rev = "10cca6e167fba63a7a3260d8b9647d9f01a655bf" }
+firewood-storage = { git = "https://github.com/slippage-samurai/firewood", rev = "10cca6e167fba63a7a3260d8b9647d9f01a655bf" }

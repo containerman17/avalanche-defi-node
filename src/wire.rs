@@ -1,0 +1,150 @@
+//! Little endian. Frame length excludes its own u32. Every frame then contains
+//! kind:u8 and id:u64. Events have id 0. Requests use distinct nonzero IDs.
+use anyhow::{ensure, Result};
+use follower::{BlockInfo, Forecast};
+use node::writes::Delta;
+use store::{Account, AcctChange};
+
+pub const STATUS: u8 = 1;
+pub const READ: u8 = 2;
+pub const SCAN: u8 = 3;
+pub const SEND: u8 = 4;
+
+pub const ACCOUNT: u8 = 1;
+pub const SLOT: u8 = 2;
+pub const CODE: u8 = 3;
+pub const STORAGE_ROOT: u8 = 4;
+
+pub const RESULT: u8 = 0x40;
+pub const ROWS: u8 = 0x41;
+pub const ERROR: u8 = 0x42;
+pub const NOT_READY: u8 = 0x43;
+pub const OUT_OF_RANGE: u8 = 0x44;
+
+pub const SEEN: u8 = 0x80;
+pub const VERIFIED: u8 = 0x81;
+pub const INVALID: u8 = 0x82;
+pub const OVERLAY: u8 = 0x83;
+pub const PREFERENCE: u8 = 0x84;
+pub const FINALIZED: u8 = 0x85;
+pub const SCHEDULE: u8 = 0x86;
+
+pub const LATEST: u64 = u64::MAX;
+pub const MAX_REQUEST: usize = 4 << 20;
+pub const MAX_RESPONSE: usize = 32 << 20;
+pub const CHUNK: usize = 256 << 10;
+
+pub(crate) fn take<const N: usize>(buf: &mut &[u8]) -> Result<[u8; N]> {
+    ensure!(buf.len() >= N, "truncated request");
+    let (first, rest) = buf.split_at(N);
+    *buf = rest;
+    Ok(first.try_into().unwrap())
+}
+
+pub(crate) struct Frame(pub Vec<u8>);
+impl Frame {
+    pub fn new(kind: u8, id: u64) -> Self {
+        let mut f = Self(Vec::with_capacity(128));
+        f.bytes(&[0; 4]);
+        f.byte(kind);
+        f.num(id);
+        f
+    }
+    pub fn byte(&mut self, x: u8) {
+        self.0.push(x);
+    }
+    pub fn bytes(&mut self, x: &[u8]) {
+        self.0.extend_from_slice(x);
+    }
+    pub fn count(&mut self, x: usize) {
+        self.bytes(&u32::try_from(x).expect("frame count").to_le_bytes());
+    }
+    pub fn num(&mut self, x: u64) {
+        self.bytes(&x.to_le_bytes());
+    }
+    pub fn blob(&mut self, x: &[u8]) {
+        self.count(x.len());
+        self.bytes(x);
+    }
+    pub fn finish(mut self) -> Vec<u8> {
+        let n = u32::try_from(self.0.len() - 4).expect("frame size");
+        self.0[..4].copy_from_slice(&n.to_le_bytes());
+        self.0
+    }
+    pub fn account(&mut self, a: &Account) {
+        self.num(a.nonce);
+        self.bytes(&a.balance);
+        self.bytes(&a.code_hash);
+        self.byte(u8::from(a.multicoin));
+    }
+    pub fn block(kind: u8, b: &BlockInfo) -> Self {
+        let mut f = Self::new(kind, 0);
+        f.num(b.height);
+        f.bytes(&b.hash);
+        f.bytes(&b.parent);
+        f.bytes(&b.id);
+        f.bytes(&b.parent_id);
+        f.num(b.time_ms);
+        f.byte(u8::from(b.backfill));
+        f
+    }
+    pub fn forecast(s: &Forecast) -> Self {
+        let mut f = Self::block(SCHEDULE, &s.head);
+        f.num(s.p_height);
+        f.count(s.slots.len());
+        for slot in &s.slots {
+            f.num(slot.height);
+            f.num(slot.time_ms);
+            f.num(slot.slot);
+            f.bytes(&slot.proposer);
+        }
+        f
+    }
+    pub fn overlay(b: &BlockInfo, d: &Delta) -> Self {
+        let mut f = Self::block(OVERLAY, b);
+        f.count(d.keys.len());
+        for (pre, aw) in d.keys.iter().zip(&d.writes.accounts) {
+            f.bytes(&pre.address);
+            match aw.change {
+                AcctChange::None => f.byte(0),
+                AcctChange::Delete => f.byte(1),
+                AcctChange::Set(a) => {
+                    f.byte(2);
+                    f.account(&a);
+                }
+            }
+            f.byte(u8::from(aw.wipe_storage));
+            f.count(aw.slots.len());
+            for (slot, (_, v)) in pre.slots.iter().zip(&aw.slots) {
+                f.bytes(slot);
+                f.bytes(v);
+            }
+        }
+        f.count(d.deployed.len());
+        for (hash, code) in &d.deployed {
+            f.bytes(hash);
+            f.blob(code);
+        }
+        f
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn framing_and_truncated_keys() {
+        let mut f = Frame::new(READ, 7);
+        f.num(5);
+        let data = f.finish();
+        let mut data = data.as_slice();
+        assert_eq!(
+            u32::from_le_bytes(take(&mut data).unwrap()) as usize,
+            data.len()
+        );
+        assert_eq!(take::<1>(&mut data).unwrap(), [READ]);
+        assert_eq!(u64::from_le_bytes(take(&mut data).unwrap()), 7);
+        assert!(take::<20>(&mut data).is_err());
+        assert_eq!(u64::from_le_bytes(take(&mut data).unwrap()), 5);
+    }
+}

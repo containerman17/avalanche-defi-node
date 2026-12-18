@@ -7,6 +7,7 @@ use std::time::Duration;
 /// Sends return the write time (ns), 0 when the peer is not up (then no
 /// Failed event follows).
 pub trait Wire: Send + Sync {
+    fn stop(&self) {}
     fn node_id(&self) -> NodeId;
     fn pull_query(&self, peer: NodeId, chain: ChainId, req: u32, deadline: Duration, block: Id, height: u64) -> u64;
     fn get(&self, peer: NodeId, chain: ChainId, req: u32, deadline: Duration, block: Id) -> u64;
@@ -25,6 +26,7 @@ pub trait Wire: Send + Sync {
 }
 
 impl Wire for Net {
+    fn stop(&self) { Net::stop(self) }
     fn node_id(&self) -> NodeId {
         self.node_id
     }

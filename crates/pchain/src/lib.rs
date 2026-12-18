@@ -156,11 +156,16 @@ impl PartialEq for sampler::WeightedHeap {
 impl Eq for sampler::WeightedHeap {}
 
 impl ValidatorSet {
-    fn new(map: &BTreeMap<NodeId, u64>) -> ValidatorSet {
+    pub fn new(map: &BTreeMap<NodeId, u64>) -> ValidatorSet {
         let validators: Vec<(NodeId, u64)> = map.iter().map(|(k, v)| (*k, *v)).collect();
         let weights: Vec<u64> = validators.iter().map(|v| v.1).collect();
         let total = weights.iter().sum();
         ValidatorSet { heap: sampler::WeightedHeap::new(&weights), validators, total }
+    }
+    pub fn proposer(&self, chain_id: [u8; 32], c_height: u64, slot: u64) -> Option<NodeId> {
+        let source = u64::from_be_bytes(chain_id[..8].try_into().unwrap());
+        let i = sampler::expected_index(&self.heap, self.total, source, c_height, slot)?;
+        Some(self.validators[i].0)
     }
     pub fn weight(&self, node: &NodeId) -> u64 {
         self.validators.binary_search_by(|v| v.0.cmp(node)).map(|i| self.validators[i].1).unwrap_or(0)
@@ -429,9 +434,19 @@ impl PChain {
     }
 
     pub fn open_with(dir: &Path, built_in_snapshot: &[u8], cfg: Config) -> Result<PChain> {
+        Self::open_snapshot(dir, built_in_snapshot, cfg, true)
+    }
+
+    /// An explicit seed can predate all local checkpoints. The earlier validator
+    /// weights are needed when rebuilding an archive from an older C-Chain root.
+    pub fn from_snapshot(dir: &Path, snapshot: &[u8]) -> Result<PChain> {
+        Self::open_snapshot(dir, snapshot, Config::default(), false)
+    }
+
+    fn open_snapshot(dir: &Path, built_in_snapshot: &[u8], cfg: Config, resume: bool) -> Result<PChain> {
         let text = snapshot::unpack(built_in_snapshot)?;
         let mut best = snapshot::parse(&text)?;
-        for (_, path) in snapshot::local_files(dir)? {
+        for (_, path) in if resume { snapshot::local_files(dir)? } else { vec![] } {
             // A torn or wrong-checksum file is skipped.
             let Ok(text) = std::fs::read(&path) else { continue };
             let Ok(s) = snapshot::parse(&text) else { continue };
@@ -458,6 +473,11 @@ impl PChain {
 
     pub fn height(&self) -> u64 {
         self.pending.as_ref().map_or(self.st.height, |b| b.height)
+    }
+
+    /// The state saved in a snapshot excludes a pending proposal.
+    pub fn committed(&self) -> (u64, [u8; 32]) {
+        (self.st.height, self.st.id)
     }
 
     /// ID of the last applied block.
@@ -573,9 +593,7 @@ impl PChain {
     /// height is outside the window or the set is empty (anyone may propose).
     pub fn proposer(&self, chain_id: [u8; 32], p_height: u64, c_height: u64, slot: u64) -> Option<NodeId> {
         let set = self.validators(p_height)?;
-        let source = u64::from_be_bytes(chain_id[..8].try_into().unwrap());
-        let i = sampler::expected_index(&set.heap, set.total, source, c_height, slot)?;
-        Some(set.validators[i].0)
+        set.proposer(chain_id, c_height, slot)
     }
 
     /// Writes the committed state and the window as a text snapshot into

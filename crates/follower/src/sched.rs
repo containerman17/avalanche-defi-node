@@ -1,6 +1,6 @@
-//! WHEN and TO WHOM: the one seam for the block puller and the tx pusher.
+//! WHEN and TO WHOM: the one seam for the block puller.
 //! The follower only wires: it reports peers up and down, round trips, each
-//! new tip as a [`Slot`], answers and txs; the [`Pacer`] thread runs the
+//! new tip as a [`Slot`], answers; the [`Pacer`] thread runs the
 //! [`Action`]s that `next` returns at their time and writes them itself.
 //! The real scheduler is the pure library `scheduler`; [`Aimed`] is the old simple
 //! poll, kept for A/B. Times are CLOCK_REALTIME ns.
@@ -24,9 +24,6 @@ pub trait Scheduler: Send {
     fn on_block(&mut self, slot: Slot, now: u64);
     /// `named_height`: height of the block the Chits named, if we hold it
     fn on_answer(&mut self, peer: NodeId, height: u64, had_block: bool, named_height: Option<u64>, now: u64);
-    fn submit_tx(&mut self, tx_id: u64, lead_ns: u64, now: u64);
-    /// the tx is in a block we saw: no more sends
-    fn tx_landed(&mut self, tx_id: u64);
     /// actions due now, and when to call again (ns)
     fn next(&mut self, now: u64) -> (Vec<Action>, u64);
     fn name(&self) -> &'static str;
@@ -56,12 +53,6 @@ impl Scheduler for scheduler::Scheduler {
     fn on_answer(&mut self, peer: NodeId, height: u64, had_block: bool, named_height: Option<u64>, now: u64) {
         scheduler::Scheduler::on_answer(self, peer.0, height, had_block, named_height, now)
     }
-    fn submit_tx(&mut self, tx_id: u64, lead_ns: u64, now: u64) {
-        scheduler::Scheduler::submit_tx(self, tx_id, lead_ns, now)
-    }
-    fn tx_landed(&mut self, tx_id: u64) {
-        scheduler::Scheduler::tx_landed(self, tx_id)
-    }
     fn next(&mut self, now: u64) -> (Vec<Action>, u64) {
         scheduler::Scheduler::next(self, now)
     }
@@ -81,19 +72,17 @@ impl Scheduler for scheduler::Scheduler {
 /// every `every` from the parent's C header time (the ACP-226 delay is not
 /// used, as before), slot-1 and slot-2 proposers every 4 x `every`; nothing
 /// else. At 50 ms: 20 queries/s to the slot-0 proposer, 5/s to each backup,
-/// only while a height is open. Txs: no plan, so each one comes back at
-/// once as `TxNoRoute` with a zero proposer (the caller sends by rule R).
+/// only while a height is open.
 pub struct Aimed {
     pub every: u64,
     slot: Option<Slot>,
     next0: u64,
     next_b: u64,
-    txs: Vec<u64>,
 }
 
 impl Aimed {
     pub fn new(every_ms: u64) -> Aimed {
-        Aimed { every: every_ms * MS, slot: None, next0: 0, next_b: 0, txs: vec![] }
+        Aimed { every: every_ms * MS, slot: None, next0: 0, next_b: 0 }
     }
 }
 
@@ -114,14 +103,8 @@ impl Scheduler for Aimed {
         self.slot = Some(slot);
     }
     fn on_answer(&mut self, _: NodeId, _: u64, _: bool, _: Option<u64>, _: u64) {}
-    fn submit_tx(&mut self, tx_id: u64, _: u64, _: u64) {
-        self.txs.push(tx_id);
-    }
-    fn tx_landed(&mut self, tx_id: u64) {
-        self.txs.retain(|t| *t != tx_id);
-    }
     fn next(&mut self, now: u64) -> (Vec<Action>, u64) {
-        let mut v: Vec<Action> = self.txs.drain(..).map(|tx_id| Action::TxNoRoute { tx_id, proposer: [0; 20] }).collect();
+        let mut v = Vec::new();
         let Some(s) = &self.slot else { return (v, now + 20 * MS) };
         if now >= self.next0 {
             if let Some(p) = s.proposers.first() {
@@ -154,35 +137,22 @@ pub struct SentQ {
     pub sent: u64,
 }
 
-/// A tx handed to the pusher.
-pub struct PTx {
-    pub hash: [u8; 32],
-    pub app: Vec<u8>,
-    pub lead_ns: u64,
-    pub submit_ns: u64,
-}
-
 pub struct PacerSt {
+    stopped: bool,
     pub sched: Box<dyn Scheduler>,
     dirty: bool,
     /// no actions while the follower bootstraps
     pub paused: bool,
     /// the block the puller's PullQuery names
     pub name: Id,
-    pub txs: HashMap<u64, PTx>,
-    next_tx: u64,
-    /// rule R targets for a tx with no plan
-    pub rule_r: Vec<NodeId>,
     /// queries per peer since the last take (NSTAT)
     pub per_peer: HashMap<NodeId, u64>,
     pub queries: u64,
-    pub pushes: u64,
     /// write time - planned time of timer-due actions (ns), since the last take
     pub late: Vec<u64>,
-    pub log: Vec<String>,
 }
 
-/// The puller and pusher thread: calls `next` at the scheduler's wake time
+/// The puller thread: calls `next` at the scheduler's wake time
 /// and writes the actions itself (avanet writes on the caller's thread).
 pub struct Pacer {
     pub st: Mutex<PacerSt>,
@@ -200,16 +170,12 @@ impl Pacer {
             st: Mutex::new(PacerSt {
                 sched,
                 dirty: false,
+                stopped: false,
                 paused: true,
                 name: Id([0; 32]),
-                txs: HashMap::new(),
-                next_tx: 1,
-                rule_r: vec![],
                 per_peer: HashMap::new(),
                 queries: 0,
-                pushes: 0,
                 late: vec![],
-                log: vec![],
             }),
             cv: Condvar::new(),
             sent: Mutex::new(HashMap::new()),
@@ -225,7 +191,7 @@ impl Pacer {
     pub fn next_req(&self) -> u32 {
         let (lo, hi) = (self.lo, self.hi);
         let step = |r: u32| if r >= hi || r < lo { lo } else { r + 1 };
-        step(self.req.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |r| Some(step(r))).unwrap())
+        step(self.req.try_update(Ordering::Relaxed, Ordering::Relaxed, |r| Some(step(r))).unwrap())
     }
 
     /// Runs `f` on the state and wakes the thread to plan again.
@@ -238,36 +204,13 @@ impl Pacer {
         r
     }
 
-    /// A tx to push `lead_ns` before the next build; returns its tx ID.
-    pub fn submit_tx(&self, hash: [u8; 32], app: Vec<u8>, lead_ns: u64) -> u64 {
-        let now = avanet::now_ns();
-        self.with(|s| {
-            let id = s.next_tx;
-            s.next_tx += 1;
-            s.txs.insert(id, PTx { hash, app, lead_ns, submit_ns: now });
-            s.sched.submit_tx(id, lead_ns, now);
-            id
-        })
-    }
-
-    /// A block holds these tx hashes (seen, not only accepted): each of our
-    /// txs among them gets no more sends. Returns (tx ID, hash) of those found.
-    pub fn txs_seen(&self, hashes: &[[u8; 32]]) -> Vec<(u64, [u8; 32])> {
-        let mut g = self.st.lock().unwrap();
-        if g.txs.is_empty() {
-            return vec![];
-        }
-        let found: Vec<(u64, [u8; 32])> = g.txs.iter().filter(|(_, t)| hashes.contains(&t.hash)).map(|(id, t)| (*id, t.hash)).collect();
-        for (id, _) in &found {
-            g.txs.remove(id);
-            g.sched.tx_landed(*id);
-        }
-        found
-    }
-
     pub fn start(self: &Arc<Self>, net: Arc<dyn Wire>) {
         let me = self.clone();
         std::thread::Builder::new().name("pacer".into()).spawn(move || me.run(net)).expect("pacer thread");
+    }
+
+    pub fn stop(&self) {
+        self.with(|s| s.stopped = true);
     }
 
     fn run(&self, net: Arc<dyn Wire>) {
@@ -278,6 +221,7 @@ impl Pacer {
         let mut planned = 0u64;
         let mut g = self.st.lock().unwrap();
         loop {
+            if g.stopped { return }
             if g.paused {
                 g.dirty = false;
                 g = self.cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0;
@@ -289,25 +233,9 @@ impl Pacer {
             let (acts, wake) = g.sched.next(now);
             g.dirty = false;
             let name = g.name;
-            // tx bytes for the pushes (removed after the last planned send is
-            // not known here: kept until the tx map is trimmed below)
-            let pushes: Vec<(NodeId, u64, Option<([u8; 32], Vec<u8>, u64)>)> = acts
-                .iter()
-                .filter_map(|a| match a {
-                    Action::PushTx { peer, tx_id } => Some((NodeId(*peer), *tx_id, g.txs.get(tx_id).map(|t| (t.hash, t.app.clone(), t.lead_ns)))),
-                    Action::TxNoRoute { tx_id, proposer } => {
-                        let targets = if *proposer == [0; 20] { g.rule_r.clone() } else { vec![] };
-                        Some((NodeId(*proposer), *tx_id | (1 << 63), g.txs.get(tx_id).map(|t| (t.hash, t.app.clone(), t.lead_ns)).filter(|_| !targets.is_empty())))
-                    }
-                    _ => None,
-                })
-                .collect();
-            let rule_r = g.rule_r.clone();
             drop(g);
-            let mut out_log = vec![];
             let mut late = vec![];
             let mut per_peer: Vec<NodeId> = vec![];
-            let mut npush = 0;
             for a in &acts {
                 if let Action::Query { peer, height } = a {
                     let peer = NodeId(*peer);
@@ -322,43 +250,12 @@ impl Pacer {
                     }
                 }
             }
-            for (peer, tx_id, tx) in pushes {
-                let Some((hash, app, lead)) = tx else {
-                    if tx_id >> 63 == 1 {
-                        out_log.push(format!("TXNOROUTE tx {} proposer {peer} (a near peer send is planned by the scheduler)", tx_id & !(1 << 63)));
-                    }
-                    continue;
-                };
-                let hx: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-                if tx_id >> 63 == 1 {
-                    // no plan: rule R (slot-0 proposers of tip+1..tip+3) now
-                    let w = net.app_gossip(&rule_r, self.chain, &app);
-                    for (p, t) in w {
-                        out_log.push(format!("TXPUSH 0x{hx} peer {p} lead_ms {} planned 0 write_ns {t} rule_r", lead / MS));
-                        npush += 1;
-                    }
-                } else {
-                    let w = net.app_gossip(&[peer], self.chain, &app);
-                    for (p, t) in w {
-                        if timer && t != 0 {
-                            late.push(t.saturating_sub(planned));
-                        }
-                        out_log.push(format!("TXPUSH 0x{hx} peer {p} lead_ms {} planned {} write_ns {t}", lead / MS, if timer { planned } else { 0 }));
-                        npush += 1;
-                    }
-                }
-            }
             g = self.st.lock().unwrap();
             g.queries += per_peer.len() as u64;
-            g.pushes += npush;
             for p in per_peer {
                 *g.per_peer.entry(p).or_default() += 1;
             }
             g.late.extend(late);
-            g.log.extend(out_log);
-            // a tx is dropped 30 s after its submit (its sends are long due)
-            let now = avanet::now_ns();
-            g.txs.retain(|_, t| now < t.submit_ns + 30_000_000_000);
             if g.dirty {
                 planned = 0;
                 continue;
@@ -419,7 +316,8 @@ mod pacer_tests {
     use super::*;
     use avanet::{ChainId, Stats};
 
-    struct Rec(Mutex<Vec<(char, NodeId, u64, Id)>>);
+    #[derive(Default)]
+    struct Rec(Mutex<Vec<(char, NodeId, u64, Id)>>, Mutex<Vec<Vec<u8>>>, std::sync::atomic::AtomicBool);
     impl Wire for Rec {
         fn node_id(&self) -> NodeId {
             NodeId([0; 20])
@@ -444,8 +342,9 @@ mod pacer_tests {
         fn get_accepted(&self, _: NodeId, _: ChainId, _: u32, _: Duration, _: &[Id]) -> u64 {
             0
         }
-        fn app_gossip(&self, peers: &[NodeId], _: ChainId, _: &[u8]) -> Vec<(NodeId, u64)> {
-            let t = avanet::now_ns();
+        fn app_gossip(&self, peers: &[NodeId], _: ChainId, bytes: &[u8]) -> Vec<(NodeId, u64)> {
+            self.1.lock().unwrap().push(bytes.to_vec());
+            let t = if self.2.load(Ordering::Relaxed) { 0 } else { avanet::now_ns() };
             peers.iter().map(|p| {
                 self.0.lock().unwrap().push(('t', *p, t, Id([0; 32])));
                 (*p, t)
@@ -460,11 +359,43 @@ mod pacer_tests {
         }
     }
 
+    #[test]
+    fn single_ordered_gossip_without_retry_or_fallback() {
+        use crate::{events::Target, network::Network, txout, BlockInfo, Shared, TxOut};
+        let net = Arc::new(Rec::default());
+        let shared = Arc::new(Shared::default());
+        *shared.net.lock().unwrap() = Some(net.clone());
+        let out = TxOut { shared: shared.clone(), chain: Network::Fuji.c_chain() };
+        let a = alloy_primitives::hex!("02d082a869800101825208808080c0800101");
+        let mut b = a;
+        b[5] = 1;
+        assert!(out.send_tx(&a).is_err());
+        let set = pchain::ValidatorSet::new(&[(pchain::NodeId([9; 20]), 42)].into());
+        *shared.target.lock().unwrap() = Some(Target {
+            head: BlockInfo { height: 11, time_ms: 0, hash: [3; 32], parent: [4; 32], id: [5; 32], parent_id: [6; 32], backfill: false },
+            parent_s: 0, delay_ms: 700, validators: Arc::new(set),
+        });
+        assert!(out.submit(&[&a, &[0xff; 9]]).is_err());
+        let mut wrong = b;
+        wrong[4] = 0x6a;
+        assert!(out.submit(&[&a, &wrong]).is_err());
+        let result = out.submit(&[&a, &b, &a]).unwrap();
+        assert_eq!(result.tip, 11);
+        assert_eq!(result.writes.len(), 1);
+        assert_eq!(result.writes[0].0, NodeId([9; 20]));
+        let expected = txout::app_bytes(&[a, b, a].map(|raw| txout::gossip_entry(&raw).unwrap()));
+        assert_eq!(&*net.1.lock().unwrap(), &[expected]);
+        net.2.store(true, Ordering::Relaxed);
+        assert!(out.send_tx(&a).is_err());
+        assert_eq!(net.1.lock().unwrap().len(), 2);
+        assert_eq!(net.0.lock().unwrap().len(), 2);
+    }
+
     /// The library scheduler on the pacer thread: the first burst query to
-    /// the slot-0 proposer and a tx push go out at their planned time.
+    /// the slot-0 proposer goes out at the planned time.
     #[test]
     fn pacer_writes_on_time() {
-        let rec = Arc::new(Rec(Mutex::new(vec![])));
+        let rec = Arc::new(Rec::default());
         let p = Pacer::new(Box::new(scheduler::Scheduler::new(scheduler::Config::default())), Id([1; 32]), 10, 1000);
         p.start(rec.clone());
         let ids: Vec<NodeId> = (1..=4u8).map(|i| NodeId([i; 20])).collect();
@@ -482,50 +413,17 @@ mod pacer_tests {
             s.name = name;
             s.paused = false;
         });
-        let (h, tx) = ([3; 32], vec![1, 2, 3]);
-        let _ = p.submit_tx(h, tx, 20 * MS);
         std::thread::sleep(Duration::from_millis(500));
+        p.stop();
         let w = rec.0.lock().unwrap().clone();
         let q0: Vec<u64> = w.iter().filter(|x| x.0 == 'q' && x.1 == ids[0]).map(|x| x.2).collect();
         assert!(w.iter().all(|x| x.0 != 'q' || x.3 == name), "queries name the given block");
         // first landing e + 1 ms, one-way 10 ms: written at e - 9 ms
         let first = q0[0] as i64 - (e as i64 - 9 * MS as i64);
         assert!((0..3_000_000).contains(&first), "first query {first} ns after its planned time");
-        // the push: e - lead 20 - one-way 10 - 2 x rttvar (10) = e - 50 ms
-        let t: Vec<u64> = w.iter().filter(|x| x.0 == 't' && x.1 == ids[0]).map(|x| x.2).collect();
-        assert_eq!(t.len(), 1, "one push to the slot-0 proposer");
-        let d = t[0] as i64 - (e as i64 - 50 * MS as i64);
-        assert!((0..3_000_000).contains(&d), "push {d} ns after its planned time");
         let mut late = std::mem::take(&mut p.st.lock().unwrap().late);
         let (p50, p99, max) = quantiles_us(&mut late);
         eprintln!("pacer: {} queries, lateness p50 {p50} p99 {p99} max {max} us", q0.len());
         assert!(max < 3000);
-    }
-
-    /// A tx seen in a block before its planned send is never pushed.
-    #[test]
-    fn seen_tx_is_not_pushed() {
-        let rec = Arc::new(Rec(Mutex::new(vec![])));
-        let p = Pacer::new(Box::new(scheduler::Scheduler::new(scheduler::Config::default())), Id([1; 32]), 10, 1000);
-        p.start(rec.clone());
-        let ids: Vec<NodeId> = (1..=4u8).map(|i| NodeId([i; 20])).collect();
-        let now = avanet::now_ns();
-        // earliest build in 300 ms: the push is planned about 250 ms from now
-        let parent_ms = now / MS - 600;
-        p.with(|s| {
-            for i in &ids {
-                s.sched.on_up(*i);
-                s.sched.on_rtt(*i, 20 * MS, now);
-            }
-            s.sched.on_block(Slot { height: 5, parent_pvm_time_s: parent_ms / 1000, parent_time_ms: parent_ms, min_delay_ms: 900, proposers: ids.iter().map(|n| n.0).collect() }, now);
-            s.paused = false;
-        });
-        let id = p.submit_tx([3; 32], vec![1, 2, 3], 20 * MS);
-        let id2 = p.submit_tx([4; 32], vec![4], 20 * MS);
-        assert_eq!(p.txs_seen(&[[9; 32], [3; 32]]), vec![(id, [3; 32])]);
-        assert!(p.txs_seen(&[[3; 32]]).is_empty(), "already dropped");
-        std::thread::sleep(Duration::from_millis(500));
-        let w = rec.0.lock().unwrap().clone();
-        assert_eq!(w.iter().filter(|x| x.0 == 't').count(), 1, "only the unseen tx {id2} is pushed");
     }
 }

@@ -1,7 +1,7 @@
 //! Synthetic state and write streams for tests, the oracles and a timing harness.
 
 use crate::keccak::keccak256;
-use crate::snapshot::{SnapHeader, SnapWriter};
+
 use crate::types::*;
 use crate::writes::{AccountWrite, AcctChange, BlockWrites};
 use std::collections::BTreeMap;
@@ -105,30 +105,6 @@ impl Model {
         crate::node::root_of(&keys, &vs)
     }
 
-    pub fn write_snapshot(&self, path: &Path, five: bool, height: u64) -> Result<SnapHeader> {
-        let h = SnapHeader {
-            five_fields: five,
-            network_id: 1,
-            evm_chain_id: 43114,
-            exec_height: height,
-            exec_block_hash: keccak256(&height.to_le_bytes()),
-            state_root: self.state_root(five),
-            header_height: height + 1,
-            header_hash: keccak256(&(height + 1).to_le_bytes()),
-            ..Default::default()
-        };
-        let mut w = SnapWriter::create(path, h)?;
-        for (k, (a, s)) in &self.accts {
-            w.account(k, a, &Self::storage_root(s))?;
-            for (sk, sv) in s {
-                w.slot(sk, sv)?;
-            }
-        }
-        for (h, c) in &self.codes {
-            w.code(h, c)?;
-        }
-        w.finish()
-    }
 }
 
 /// Generator knobs.

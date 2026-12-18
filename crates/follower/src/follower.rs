@@ -9,7 +9,8 @@ use crate::pengine::{p_tip_text, parse_p, read_p_tip, PEnv, PSt, PState, P_CHAIN
 use crate::sample::{sample, Rng};
 use crate::sched::{min_delay_ms, quantiles_us, Aimed, Pacer, Scheduler, Slot};
 use crate::network::Network;
-use crate::{pvm, Cmd, Shared};
+use crate::events::{BootstrapWeights, Target};
+use crate::{pvm, ArchiveMeta, BlockInfo, Cmd, Forecast, Shared};
 use alloy_primitives::B256;
 use anyhow::{anyhow, bail, ensure, Result};
 use crate::wire::Wire;
@@ -128,8 +129,16 @@ struct CB {
     tries: u32,
     /// first verify call (wall ns, 0 = none yet)
     verify_ns: u64,
-    /// the proposervm signer once the signer rule passed (PROP lines)
-    signer: Option<[u8; 20]>,
+    archive: Option<ArchiveMeta>,
+}
+
+impl CB {
+    fn info(&self, backfill: bool) -> BlockInfo {
+        BlockInfo {
+            height: self.height, hash: self.eth.0, parent: self.eth_parent.0,
+            id: self.id.0, parent_id: self.parent.0, time_ms: self.stamp_ms, backfill,
+        }
+    }
 }
 
 /// Parses a C-Chain proposervm block and decodes its inner block.
@@ -185,10 +194,10 @@ fn parse_c(raw: Vec<u8>, recv_ns: u64, min_ts: u64) -> Result<CB, String> {
         (None, Some((h, x))) => (h, *x),
         (None, None) => unreachable!(),
     };
-    let stamp_ms = h.time_milliseconds.unwrap_or(h.time * 1000);
+    let stamp_ms = h.time_milliseconds.unwrap_or(h.time.saturating_mul(1000));
     let mde = h.min_delay_excess;
     let (id, parent, ts, ph, height, eth_parent) = (Id(e.id), Id(e.parent), e.ts, e.p_height, h.number, h.parent_hash);
-    Ok(CB { id, parent, height, ts, ph, raw: Arc::new(raw), eth, eth_parent, stamp_ms, mde, recv_ns, st: St::Unverified, cblock: cb, put_ns: buddy::clock::wall_ns(), tries: 0, verify_ns: 0, signer: None })
+    Ok(CB { id, parent, height, ts, ph, raw: Arc::new(raw), eth, eth_parent, stamp_ms, mde, recv_ns, st: St::Unverified, cblock: cb, put_ns: buddy::clock::wall_ns(), tries: 0, verify_ns: 0, archive: None })
 }
 
 fn blk_of(b: &mut CB, backfill: bool) -> Result<Arc<Blk>, String> {
@@ -258,6 +267,8 @@ pub struct Counters {
 
 /// The VM, sender and samplers the engine sees.
 pub struct CEnv {
+    shared: Arc<Shared>,
+    forecast_at: Option<(Instant, u64)>,
     net: Arc<dyn Wire>,
     chain: Id,
     /// network of `chain` (Fuji for an unknown chain, as before)
@@ -325,6 +336,8 @@ impl CEnv {
     /// layers' block events and their verify answers).
     pub fn new(net: Arc<dyn Wire>, chain: Id, pc: PChain, out: Sender<BEv>, vrx: Receiver<(B256, Result<(), String>)>, log: bool) -> CEnv {
         CEnv {
+            shared: Arc::new(Shared::default()),
+            forecast_at: None,
             network: Network::of_chain(&chain).unwrap_or(Network::Fuji),
             net,
             chain,
@@ -377,10 +390,11 @@ impl CEnv {
     fn wait_verified_at(&mut self, hash: B256, t: Instant) -> Result<(), String> {
         loop {
             let left = VERIFY_WAIT.checked_sub(t.elapsed()).ok_or("no answer from the layers")?;
-            match self.vrx.recv_timeout(left) {
+            if self.shared.stopping() { return Err("layers ended".into()) }
+            match self.vrx.recv_timeout(left.min(Duration::from_millis(50))) {
                 Ok((h, r)) if h == hash => return r,
                 Ok(_) => continue,
-                Err(RecvTimeoutError::Timeout) => return Err("no answer from the layers".into()),
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(_) => return Err("layers ended".into()),
             }
         }
@@ -418,16 +432,20 @@ impl CEnv {
         if !matches!(p.st, St::Verified | St::Accepted) {
             return Err("parent not verified".into());
         }
-        if b.height != p.height + 1 {
+        if Some(b.height) != p.height.checked_add(1) {
+            self.bad.insert(*id, "height is not parent + 1".into());
             return Err("height is not parent + 1".into());
         }
         if b.eth_parent != p.eth {
+            self.bad.insert(*id, "inner parent mismatch".into());
             return Err("inner parent mismatch".into());
         }
         if b.ph < p.ph {
+            self.bad.insert(*id, "P height not monotonic".into());
             return Err("P height not monotonic".into());
         }
         if b.ts < p.ts {
+            self.bad.insert(*id, "time not monotonic".into());
             return Err("time not monotonic".into());
         }
         let now_s = avanet::now_ns() / 1_000_000_000;
@@ -471,18 +489,26 @@ impl CEnv {
                 return Err(x);
             }
             (None, None) if self.pc.validators(p.ph).is_some_and(|v| v.validators.is_empty()) => {}
-            (None, _) => return Err("unsigned block".into()),
+            (None, _) => {
+                self.bad.insert(*id, "unsigned block".into());
+                return Err("unsigned block".into());
+            }
             (Some(_), None) => return Err(format!("no proposer known for P height {}", p.ph)),
         }
+        let archive = self.shared.archive().map(|_| ArchiveMeta {
+            raw: b.raw.clone(), parent_p_height: p.ph, parent_time_s: p.ts,
+            validators: self.pc.validators(p.ph),
+        });
         let b = self.blocks.get_mut(id).unwrap();
-        b.signer = signer;
-        let blk = blk_of(b, false)?;
+        let blk = blk_of(b, false).inspect_err(|err| { self.bad.insert(*id, err.clone()); })?;
+        b.archive = archive;
         let (hash, h, stamp, recv) = (b.eth, b.height, b.stamp_ms, b.recv_ns);
         let now = buddy::clock::wall_ns();
         if self.log && now.saturating_sub(recv) >= 50_000_000 {
             let ms = |a: u64, z: u64| z.saturating_sub(a) as f64 / 1e6;
             println!("LATEVERIFY {h} {} recv->put {:.1} ms put->verify {:.1} ms verify->send {:.1} ms tries {}", short(id), ms(recv, b.put_ns), ms(b.put_ns, b.verify_ns), ms(b.verify_ns, now), b.tries);
         }
+        if let Some(o) = &self.shared.observer { o.executing(b.info(false)); }
         let _ = self.out.send(BEv::Block(blk));
         let r = self.wait_verified(hash);
         let done = buddy::clock::wall_ns();
@@ -520,6 +546,29 @@ impl CEnv {
     /// The height of a block we hold or accepted (however old), if known.
     pub fn known_height(&self, id: &Id) -> Option<u64> {
         self.blocks.get(id).map(|b| b.height).or_else(|| self.acc.height(id))
+    }
+
+    fn forecast(&mut self, changed: bool) {
+        let ph = self.pc.height();
+        if !changed && self.forecast_at.is_some_and(|(t, prev)| prev == ph && t.elapsed() < Duration::from_millis(250)) {
+            return;
+        }
+        let Some(head) = self.blocks.get(&self.pref) else { return };
+        self.forecast_at = Some((Instant::now(), ph));
+        let target = self.pc.validators(head.ph).map(|validators| Target {
+            head: head.info(false),
+            parent_s: head.ts,
+            delay_ms: head.mde.map_or(1000, min_delay_ms),
+            validators,
+        });
+        *self.shared.target.lock().unwrap() = target.clone();
+        let Some(o) = &self.shared.observer else { return };
+        if changed { o.preference(head.info(false)); }
+        let slots = match (target, self.pc.validators(ph)) {
+            (Some(target), Some(current)) => target.forecast(self.chain, avanet::now_ns() / 1_000_000, &current),
+            _ => Vec::new(),
+        };
+        o.schedule(Forecast { head: head.info(false), p_height: ph, slots });
     }
 
     fn prune(&mut self) {
@@ -590,16 +639,25 @@ impl Env for CEnv {
                 b.verify_ns = buddy::clock::wall_ns();
             }
         }
+        let known_bad = self.bad.contains_key(&id);
         match self.check(&id) {
             Ok(()) => {
                 self.c.verify_ok += 1;
                 if let Some(b) = self.blocks.get_mut(&id) {
+                    if b.st == St::Unverified {
+                        if let Some(o) = &self.shared.observer { o.verified(b.info(false), true); }
+                    }
                     b.st = St::Verified;
                 }
                 true
             }
             Err(e) => {
                 self.c.verify_fail += 1;
+                if !known_bad && self.bad.contains_key(&id) {
+                    if let (Some(o), Some(b)) = (&self.shared.observer, self.blocks.get(&id)) {
+                        o.verified(b.info(false), false);
+                    }
+                }
                 if self.log {
                     let h = self.blocks.get(&id).map_or(0, |b| b.height);
                     println!("VERIFY FAIL {h} {}: {e}", short(&id));
@@ -619,6 +677,10 @@ impl Env for CEnv {
         if self.log {
             println!("NACC {} {} stamp_ms {} acc_ns {now}", b.height, b.eth, b.stamp_ms);
         }
+        if let (Some(o), Some(meta)) = (self.shared.archive(), b.archive.take()) {
+            o.archive(b.info(false), meta);
+        }
+        if let Some(o) = &self.shared.observer { o.accepting(b.info(false)); }
         let _ = self.out.send(BEv::Accepted(Acc { height: b.height, hash: b.eth, recv_ns: now, send_ns: now, rx_wall: now }));
         self.acc.insert(&id, h);
         self.prune();
@@ -626,11 +688,14 @@ impl Env for CEnv {
     fn reject(&mut self, id: &snowman::Id) {
         self.c.rejected += 1;
         if let Some(b) = self.blocks.get_mut(&aid(id)) {
+            b.archive = None;
             b.st = St::Rejected;
         }
     }
     fn set_preference(&mut self, id: &snowman::Id) {
+        let changed = self.pref != aid(id);
         self.pref = aid(id);
+        if changed || self.forecast_at.is_none() { self.forecast(changed); }
     }
     fn send_get(&mut self, to: &snowman::NodeId, request_id: u32, block_id: &snowman::Id) {
         self.c.gets += 1;
@@ -709,10 +774,12 @@ pub struct Follower {
     p_engine: Option<Engine>,
     p_beacons: Vec<NodeId>,
     p_save: Instant,
+    saving: Option<std::thread::JoinHandle<()>>,
+    weights: Option<BootstrapWeights>,
     o: Opts,
     disc: Option<Disc>,
     bf_req: u32,
-    /// when and to whom (see `sched`): the puller and pusher thread
+    /// when and to whom (see `sched`): the puller thread
     pacer: Arc<Pacer>,
     /// first time a Chits named a block ID we did not hold (NID lines)
     seen_ids: HashMap<Id, u64>,
@@ -729,8 +796,6 @@ pub struct Follower {
     stats_t: Instant,
     /// (accepted C height, wall ns it was first seen) for the accept age metric
     m_acc: (u64, u64),
-    /// the last tips' push fan-out ([`Shared::heights`]) for the PROP lines
-    hist: std::collections::VecDeque<(u64, Vec<NodeId>)>,
 }
 
 impl Follower {
@@ -740,14 +805,18 @@ impl Follower {
         let _ = std::fs::remove_file(o.dir.join(BACKFILL_FILE));
         *shared.net.lock().unwrap() = Some(net.clone());
         let network = Network::of_chain(&o.chain).ok_or_else(|| anyhow!("unknown C-Chain ID {}", o.chain))?;
-        let snap = o.p_snapshot.clone();
-        let pc = PChain::open(&o.dir.join("pchain"), snap.as_deref().unwrap_or(network.snapshot())).map_err(|e| anyhow!("pchain open: {e}"))?;
+        let dir = o.dir.join("pchain");
+        let pc = match o.p_snapshot.take() {
+            Some(snapshot) => PChain::from_snapshot(&dir, &snapshot),
+            None => PChain::open(&dir, network.snapshot()),
+        }.map_err(|e| anyhow!("pchain open: {e}"))?;
         if pc.network().name != network.pchain_name() {
             bail!("P snapshot is for {}, the C-Chain is on {}", pc.network().name, network.pchain_name());
         }
         println!("FOLLOWER node {} P height {} (snapshot), chain {}", net.node_id(), pc.height(), short(&o.chain));
         shared.local.refresh(&pc);
         let mut env = CEnv::new(net.clone(), o.chain, pc, out, vrx, o.log);
+        env.shared = shared.clone();
         env.acc = AccIds::open(&o.dir.join(ACC_IDS_FILE), ACC_IDS);
         println!("ACCIDS {} accepted ids from {}", env.acc.len(), ACC_IDS_FILE);
         let sched = o.sched.take().unwrap_or_else(|| Box::new(Aimed::default()));
@@ -769,7 +838,7 @@ impl Follower {
         });
         println!("P beacons: {}", p_beacons.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" "));
         let mut p = PState::default();
-        if let Some(t) = read_p_tip(&o.dir, env.pc.height()) {
+        if let Some(t) = read_p_tip(&o.dir, env.pc.height()).filter(|t| t.inner_id == env.pc.last_id()) {
             p.last_acc = (t.id, t.height);
             p.blocks.insert(t.id, t);
         }
@@ -785,6 +854,8 @@ impl Follower {
             p_engine: None,
             p_beacons,
             p_save: Instant::now(),
+            saving: None,
+            weights: None,
             o,
             disc: None,
             bf_req: BF_LO,
@@ -800,7 +871,6 @@ impl Follower {
             stat_t: Instant::now(),
             stats_t: Instant::now(),
             m_acc: (0, 0),
-            hist: Default::default(),
         })
     }
 
@@ -833,16 +903,29 @@ impl Follower {
         for l in self.p.log.drain(..) {
             println!("{l}");
         }
-        let l = std::mem::take(&mut self.pacer.st.lock().unwrap().log);
-        for l in l {
-            println!("{l}");
-        }
     }
 
     /// The main loop (never returns unless the layers end).
     pub fn run(&mut self) -> Result<()> {
+        let result = self.follow();
+        let stopping = self.shared.stopping();
+        if let Some(handle) = self.saving.take() {
+            handle.join().map_err(|_| anyhow!("P snapshot writer panicked"))?;
+        }
+        if stopping {
+            if self.engine.is_some() {
+                let tip = self.committed_tip()?;
+                Self::write_p(&self.env.pc, &self.o.dir, tip)?;
+            }
+            return Ok(());
+        }
+        result
+    }
+
+    fn follow(&mut self) -> Result<()> {
         let mut next_gossip = Instant::now();
         loop {
+            if self.shared.stopping() { return Ok(()) }
             while let Ok(c) = self.cmd.try_recv() {
                 match c {
                     Cmd::Resume { from, force } => {
@@ -865,6 +948,7 @@ impl Follower {
                 Err(_) => bail!("avanet ended"),
             }
             while let Ok(ev) = self.rx.try_recv() {
+                if self.shared.stopping() { return Ok(()) }
                 self.on_net_timed(ev);
             }
             self.timers(&mut next_gossip);
@@ -925,6 +1009,7 @@ impl Follower {
     }
 
     fn timers(&mut self, next_gossip: &mut Instant) {
+        if self.engine.is_some() { self.env.forecast(false); }
         let t = self.step_start();
         self.grow_want();
         self.step_end("grow_want", t);
@@ -998,10 +1083,10 @@ impl Follower {
             let s = self.net.stats();
             let cp = self.env.connected_percent();
             let es = self.engine.as_ref().map(|e| format!("{:?} processing {}", e.stats(), e.consensus().num_processing())).unwrap_or_default();
-            let (maxpp, npeers, q, pushes, mut late, sname, near) = {
+            let (maxpp, npeers, q, mut late, sname, near) = {
                 let mut g = self.pacer.st.lock().unwrap();
                 let pp = std::mem::take(&mut g.per_peer);
-                let r = (pp.values().max().copied().unwrap_or(0), pp.len(), g.queries, g.pushes, std::mem::take(&mut g.late), g.sched.name(), g.sched.report());
+                let r = (pp.values().max().copied().unwrap_or(0), pp.len(), g.queries, std::mem::take(&mut g.late), g.sched.name(), g.sched.report());
                 r
             };
             if !near.is_empty() {
@@ -1011,7 +1096,7 @@ impl Follower {
             let (l50, l99, lmax) = quantiles_us(&mut late);
             let (hs, hp, ht, np) = self.shared.local.holds.take();
             println!("LOCALAPI 60s max_hold_ns snap {hs} publish {hp} max_publish_call_ns {ht} heads_published {np}");
-            println!("PACER {sname} queries {q} pushes {pushes} peers_60s {npeers} late_n {n} late_us p50 {l50} p99 {l99} max {lmax}");
+            println!("PACER {sname} queries {q} peers_60s {npeers} late_n {n} late_us p50 {l50} p99 {l99} max {lmax}");
             println!(
                 "NSTAT up {} connected_stake {:.3} P {} C accepted {} net_acc {} {:?} engine {es} max_req_per_peer_60s {maxpp} dials {} dial_fail {} closes {:?}",
                 s.up,
@@ -1062,22 +1147,40 @@ impl Follower {
     /// the P verify takes per block) runs here: the 7.6 MB text, its write and
     /// the fsyncs run on a helper (they held the follower 79 to 277 ms). The tip is written after the snapshot it names.
     fn save_p(&mut self) {
+        if let Some(prev) = self.saving.take() { let _ = prev.join(); }
         self.p_save = Instant::now();
         let pc = self.env.pc.clone();
-        let tip = self.p.blocks.get(&self.p.last_acc.0).filter(|b| b.height == pc.height()).map(p_tip_text);
+        let tip = self.committed_tip();
         let dir = self.o.dir.clone();
         let r = std::thread::Builder::new().name("pchain-save".into()).spawn(move || {
-            match pc.save() {
-                Ok(path) => println!("PCHAIN saved height {} to {}", pc.height(), path.display()),
-                Err(e) => return println!("PCHAIN save failed: {e}"),
-            }
-            if let Some(t) = tip {
-                let _ = std::fs::write(dir.join("p-tip.txt"), t);
+            if let Err(e) = tip.and_then(|tip| Self::write_p(&pc, &dir, tip)) {
+                println!("PCHAIN save failed: {e}");
             }
         });
-        if let Err(e) = r {
-            println!("PCHAIN save failed: no thread: {e}");
+        match r {
+            Ok(handle) => self.saving = Some(handle),
+            Err(e) => println!("PCHAIN save failed: no thread: {e}"),
         }
+    }
+
+    fn committed_tip(&self) -> Result<String> {
+        let (height, id) = self.env.pc.committed();
+        self.p.blocks.values()
+            .find(|b| b.st == PSt::Accepted && b.height == height && b.inner_id == id)
+            .map(p_tip_text).ok_or_else(|| anyhow!("missing committed P wrapper at {height}"))
+    }
+
+    fn write_p(pc: &PChain, dir: &std::path::Path, tip: String) -> Result<()> {
+        use std::io::Write;
+        let path = pc.save().map_err(|e| anyhow!("P snapshot: {e}"))?;
+        let tmp = dir.join("p-tip.txt.tmp");
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(tip.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(tmp, dir.join("p-tip.txt"))?;
+        std::fs::File::open(dir)?.sync_all()?;
+        println!("PCHAIN saved height {} to {}", pc.committed().0, path.display());
+        Ok(())
     }
 
     /// A P-Chain message in normal operation (the second engine).
@@ -1085,6 +1188,7 @@ impl Follower {
         let Follower { p_engine, env, p, .. } = self;
         if let Some(e) = p_engine.as_mut() {
             crate::pengine::on_event(e, env, p, ev);
+            env.forecast(false);
         }
     }
 
@@ -1225,11 +1329,18 @@ impl Follower {
                     _ => match {
                         // the raw bytes of a Put that is not a proposervm block, for the log
                         let bad = pvm::parse(&block).is_none().then(|| (block.len(), alloy_primitives::hex::encode(&block)));
-                        (parse_c(block, recv_ns, min_ts), bad)
+                        // Announce as soon as the header identifies the block.
+                        // Recover senders only if Snowman asks for verification.
+                        let min = if self.shared.observer.is_some() { u64::MAX } else { min_ts };
+                        (parse_c(block, recv_ns, min), bad)
                     } {
                         (Ok(b), _) => {
                             let s = SBlock { id: sid(b.id), parent: sid(b.parent), height: b.height, size: b.raw.len() };
-                            self.txs_seen(&b);
+                            if let Some(o) = &self.shared.observer {
+                                if self.env.acc.height(&b.id).is_none() && !self.env.stale.contains(&b.id) {
+                                    o.seen(b.info(false));
+                                }
+                            }
                             if self.o.log && b.ts >= min_ts {
                                 // which request brought a new block (engine Get, discovery Get, other)
                                 let src = match kind {
@@ -1327,21 +1438,6 @@ impl Follower {
         }
     }
 
-    /// Our pushed txs in a block just parsed: the pusher stops sending them.
-    fn txs_seen(&self, b: &CB) {
-        let Some(c) = &b.cblock else { return };
-        if c.txs.is_empty() {
-            return;
-        }
-        let hashes: Vec<[u8; 32]> = c.txs.iter().map(|t| t.hash.0).collect();
-        for (id, h) in self.pacer.txs_seen(&hashes) {
-            if self.o.log {
-                let hx: String = h.iter().map(|x| format!("{x:02x}")).collect();
-                println!("TXSEEN 0x{hx} pusher_id {id} height {} block {} recv_ns {}", b.height, short(&b.id), b.recv_ns);
-            }
-        }
-    }
-
     // ---------- block puller: the scheduler's actions ----------
 
     /// The tip the puller aims past: the preferred (highest verified) block.
@@ -1349,12 +1445,10 @@ impl Follower {
         self.env.blocks.get(&self.env.pref).filter(|b| matches!(b.st, St::Verified | St::Accepted))
     }
 
-    /// Wiring only: a new tip goes to the scheduler as a Slot (and sets the
-    /// rule R tx targets); due actions go out.
+    /// The scheduler pulls on top of the preferred head.
     fn discovery(&mut self) {
         let Some(tip) = self.disc_tip() else { return };
         let (tid, th, tms, tph, tph_ts, tmde) = (tip.id, tip.height, tip.stamp_ms, tip.ph, tip.ts, tip.mde);
-        let (t_signer, t_parent) = (tip.signer, tip.parent);
         let head = (tip.eth, tip.ts, tip.recv_ns, tip.st == St::Accepted);
         let now = avanet::now_ns();
         if self.disc.as_ref().is_none_or(|d| d.tip != tid) {
@@ -1363,37 +1457,6 @@ impl Follower {
                 .then(|| (0..5).map(|s| self.env.pc.proposer(self.o.chain.0, tph, th + 1, s).map(|n| NodeId(n.0).to_string()).unwrap_or_default()).collect());
             self.shared.local.publish(crate::localapi::head_json(th, &format!("{:#x}", head.0), &tid.to_string(), head.1 * 1_000_000_000, tms, tph, head.2, head.3, next.as_deref()));
             let proposers: Vec<NodeId> = (0..SLOTS).filter_map(|s| self.env.pc.proposer(self.o.chain.0, tph, th + 1, s)).map(|n| NodeId(n.0)).collect();
-            // rule R for tx out: slot-0 proposers of tip+1..tip+3 with the tip's P height
-            let mut r = vec![];
-            for h in th + 1..=th + 3 {
-                if let Some(n) = self.env.pc.proposer(self.o.chain.0, tph, h, 0) {
-                    let n = NodeId(n.0);
-                    if !r.contains(&n) {
-                        r.push(n);
-                    }
-                }
-            }
-            *self.shared.targets.lock().unwrap() = (th, r.clone());
-            let hs: Vec<NodeId> = (th + 1..=th + crate::HEIGHTS).filter_map(|h| self.env.pc.proposer(self.o.chain.0, tph, h, 0)).map(|n| NodeId(n.0)).collect();
-            // PROP: was the new tip's signer the slot-0 proposer our push named for this height
-            // from the tips 1, 2, 3 below (1 = yes, 0 = no, - = no fan-out kept); slot from the
-            // parent's time. Counts only: no node ID in the log.
-            if self.o.log {
-                let sg = t_signer;
-                let ps = self.env.blocks.get(&t_parent).map(|p| crate::pvm::slot(p.ts, tph_ts));
-                let r: Vec<String> = (1..=3u64)
-                    .map(|k| match (sg, self.hist.iter().find(|(t, _)| *t + k == th)) {
-                        (Some(s), Some((_, v))) => v.get(k as usize - 1).map_or("-".into(), |n| ((n.0 == s) as u8).to_string()),
-                        _ => "-".into(),
-                    })
-                    .collect();
-                println!("PROP {th} slot {} signed {} r1 {} r2 {} r3 {}", ps.map_or("-".into(), |x| x.to_string()), sg.is_some() as u8, r[0], r[1], r[2]);
-            }
-            if self.hist.len() >= 8 {
-                self.hist.pop_front();
-            }
-            self.hist.push_back((th, hs.clone()));
-            *self.shared.heights.lock().unwrap() = (th, hs);
             // the slot from the PARENT (our tip): proposervm time, C header
             // time and its ACP-226 delay
             let slot = Slot { height: th + 1, parent_pvm_time_s: tph_ts, parent_time_ms: tms, min_delay_ms: tmde.map_or(0, min_delay_ms), proposers: proposers.iter().map(|n| n.0).collect() };
@@ -1401,7 +1464,6 @@ impl Follower {
             self.pacer.with(|s| {
                 s.sched.on_block(slot, now);
                 s.name = name;
-                s.rule_r = r;
                 s.paused = false;
             });
             self.disc = Some(Disc { tip: tid, fetching: HashMap::new() });
@@ -1421,7 +1483,7 @@ impl Follower {
             return;
         }
         d.fetching.insert(pref, Instant::now());
-        let exp0 = self.shared.targets.lock().unwrap().1.first().copied();
+        let exp0 = self.shared.target.lock().unwrap().as_ref().and_then(|t| t.next(self.o.chain, avanet::now_ns() / 1_000_000)).map(|s| NodeId(s.proposer));
         let near = self.pacer.st.lock().unwrap().sched.near();
         let up = self.up_vals();
         let Follower { env, .. } = self;
@@ -1445,7 +1507,7 @@ impl Follower {
     /// (P, Gets, up/down). Gives up after `timeout`.
     fn wait_for<T>(&mut self, timeout: Duration, mut f: impl FnMut(&mut Self, &NEv) -> Option<T>) -> Option<T> {
         let t = Instant::now();
-        while t.elapsed() < timeout {
+        while !self.shared.stopping() && t.elapsed() < timeout {
             let ev = match self.rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(e) => e,
                 Err(RecvTimeoutError::Timeout) => {
@@ -1474,6 +1536,7 @@ impl Follower {
         let t = Instant::now();
         let mut said = false;
         loop {
+            if self.shared.stopping() { return }
             let c: u64 = beacons.iter().filter(|b| self.env.up.contains(&b.0)).map(|b| b.1).sum();
             if c as u128 >= need {
                 return;
@@ -1493,9 +1556,11 @@ impl Follower {
             Accepted(NodeId, u32, Vec<Id>),
             Failed(NodeId, u32),
         }
+        ensure!(!self.shared.stopping(), "follower stopped");
         poll.start(&*self.net, &mut self.env.rng);
         let t = Instant::now();
         loop {
+            ensure!(!self.shared.stopping(), "follower stopped");
             for l in poll.log.drain(..) {
                 println!("{l}");
             }
@@ -1504,6 +1569,12 @@ impl Follower {
             }
             if t.elapsed() > Duration::from_secs(600) {
                 bail!("the bootstrap poll of {} did not finish in 10 min", short(&poll.chain));
+            }
+            if poll.restart {
+                self.wait_for(Duration::from_millis(200), |_, _| None::<()>);
+                ensure!(!self.shared.stopping(), "follower stopped");
+                poll.start(&*self.net, &mut self.env.rng);
+                continue;
             }
             let (chain, lo_hi) = (poll.chain, |r: u32| poll.owns(r));
             let got = self.wait_for(Duration::from_millis(200), |_, ev| match ev {
@@ -1578,6 +1649,7 @@ impl Follower {
             let mut fails = 0u32;
             let mut base_opt = false;
             'walk: loop {
+                ensure!(!self.shared.stopping(), "follower stopped");
                 let got = self.ancestors(P_CHAIN, want);
                 if got.is_empty() {
                     fails += 1;
@@ -1640,6 +1712,7 @@ impl Follower {
         let mut n = 0;
         let mut prev: Option<(u64, u64, Option<(u64, u64, i64)>)> = self.p.blocks.get(&self.p.last_acc.0).map(|b| (b.ts, b.ph, b.epoch));
         for (h, mut b) in tree {
+            ensure!(!self.shared.stopping(), "follower stopped");
             if h != self.env.pc.height() + 1 {
                 bail!("P bootstrap: gap at {} (have {h})", self.env.pc.height() + 1);
             }
@@ -1649,6 +1722,9 @@ impl Follower {
                 }
             }
             self.env.pc.apply(&b.inner).map_err(|e| anyhow!("P bootstrap: block {h} {} does not apply: {e}", short(&b.id)))?;
+            if let Some(w) = &mut self.weights {
+                if let Some(set) = self.env.pc.validators(h) { w.capture(h, set); }
+            }
             prev = Some((b.ts, b.ph, b.epoch));
             b.st = PSt::Accepted;
             self.p.last_acc = (b.id, h);
@@ -1677,6 +1753,7 @@ impl Follower {
             for id in &acc {
                 let mut tries = 0;
                 let b = loop {
+                    ensure!(!self.shared.stopping(), "follower stopped");
                     let got = self.ancestors(self.o.chain, *id);
                     if let Some(b) = got.into_iter().next().and_then(|(raw, t)| parse_c(raw, t, 0).ok()).filter(|b| b.id == *id) {
                         break b;
@@ -1697,7 +1774,11 @@ impl Follower {
             self.net_acc = self.net_acc.max(top.height);
             println!("BACKFILL tip: accepted {} {} (beacon majority)", top.height, short(&top.id));
             let (tid, th) = (top.id, top.height);
-            let blocks = self.fetch_back(tid, th, from.max(1), NodeId([0; 20]))?;
+            let low = if self.weights.is_some() { from.saturating_sub(1) } else { from };
+            let blocks = self.fetch_back(tid, th, low.max(1), NodeId([0; 20]))?;
+            if self.weights.is_some() && top.ph > self.env.pc.height() {
+                self.p_sync()?;
+            }
             if prev == u64::MAX {
                 // the stream starts with the first block: the wait for the beacons,
                 // the poll and the fetch send nothing, and the layers' idle limit
@@ -1721,12 +1802,18 @@ impl Follower {
     /// engines in normal operation.
     fn bootstrap(&mut self, from: u64) -> Result<()> {
         self.pacer.with(|s| s.paused = true);
+        self.env.forecast_at = None;
+        *self.shared.target.lock().unwrap() = None;
+        if self.shared.archive().is_some() {
+            self.weights = Some(BootstrapWeights::new(&self.env.pc).ok_or_else(|| anyhow!("incomplete P seed"))?);
+        }
         self.engine = None;
         self.p_engine = None;
         self.disc = None;
         self.env.c.backfills += 1;
         self.p_sync()?;
         let fetched = self.c_sync(from)?;
+        self.weights = None;
         self.p_sync()?;
         self.save_p();
         // P engine at the P last accepted
@@ -1742,6 +1829,7 @@ impl Follower {
         println!("P ENGINE start at {ph} {}", short(&pid));
         // every fetched block is accepted: old ids peers name are never new
         for i in (0..fetched.idx.len()).rev() {
+            ensure!(!self.shared.stopping(), "follower stopped");
             let (h, id) = fetched.id(i)?;
             self.env.acc.insert(&id, h);
         }
@@ -1789,6 +1877,7 @@ impl Follower {
         let mut peer = hint;
         let t0 = Instant::now();
         while low.map_or(true, |l| l.0 > from) {
+            ensure!(!self.shared.stopping(), "follower stopped");
             if fails >= 6 {
                 bail!("backfill: 6 failed GetAncestors in a row at {}", short(&want));
             }
@@ -1863,41 +1952,64 @@ impl Follower {
     /// executed the last one; returns how many were sent.
     fn execute_final(&mut self, blocks: &Fetched, from: u64, tip_h: u64) -> Result<u64> {
         let mut open: HashSet<B256> = HashSet::new();
-        let mut last_hash = B256::ZERO;
         let mut n = 0;
-        let t = Instant::now();
+        let mut t = Instant::now();
+        let mut previous = None;
         for i in (0..blocks.idx.len()).rev() {
+            ensure!(!self.shared.stopping(), "follower stopped");
             let mut b = blocks.read(i)?;
+            let parent = previous.replace((b.ph, b.ts));
             b.st = St::Accepted;
             if b.height < from {
                 continue;
             }
             let h = b.height;
+            if let Some(o) = &self.shared.observer {
+                let info = b.info(true);
+                o.seen(info);
+                if o.wants_archive() {
+                    let (parent_p_height, parent_time_s) = parent.unwrap_or_default();
+                    let validators = self.weights.as_mut().and_then(|w| w.at(parent_p_height));
+                    if let Some(set) = &validators {
+                        // The ProposerVM ID commits to the certificate but excludes
+                        // the signature. Check peer-supplied bytes before archiving.
+                        let envelope = pvm::parse(&b.raw).ok_or_else(|| anyhow!("malformed wrapper {h}"))?;
+                        let signer = pvm::signer(&envelope, &self.o.chain.0);
+                        let proposer = set.proposer(self.o.chain.0, h, pvm::slot(parent_time_s, b.ts));
+                        if signer != Ok(proposer.map(|p| p.0)) {
+                            o.verified(info, false);
+                            bail!("backfill: invalid proposer or wrapper signature at {h}");
+                        }
+                    }
+                    o.archive(info, ArchiveMeta { raw: b.raw.clone(), parent_p_height, parent_time_s, validators });
+                }
+                o.accepting(info);
+                o.executing(info);
+            }
             let blk = blk_of(&mut b, true).map_err(|e| anyhow!("backfill block {h}: {e}"))?;
             drop(b);
-            last_hash = blk.hash;
             open.insert(blk.hash);
             let _ = self.env.out.send(BEv::Block(blk));
             n += 1;
             while open.len() >= BF_WINDOW {
-                self.bf_answer(&mut open, last_hash, tip_h, t)?;
+                self.bf_answer(&mut open, tip_h, &mut t)?;
             }
         }
-        // wait until the layers executed the last one (they answer every block)
-        while open.contains(&last_hash) {
-            self.bf_answer(&mut open, last_hash, tip_h, t)?;
+        while !open.is_empty() {
+            self.bf_answer(&mut open, tip_h, &mut t)?;
         }
         Ok(n)
     }
 
     /// One wait for a layers' answer to a backfill block; keeps peers going
     /// meanwhile.
-    fn bf_answer(&mut self, open: &mut HashSet<B256>, last_hash: B256, tip_h: u64, t: Instant) -> Result<()> {
+    fn bf_answer(&mut self, open: &mut HashSet<B256>, tip_h: u64, t: &mut Instant) -> Result<()> {
+        ensure!(!self.shared.stopping(), "follower stopped");
         match self.env.vrx.recv_timeout(Duration::from_millis(50)) {
             Ok((h, r)) => {
-                open.remove(&h);
-                if h == last_hash {
-                    r.map_err(|e| anyhow!("backfill block {tip_h}: {e}"))?;
+                if open.remove(&h) {
+                    *t = Instant::now();
+                    r.map_err(|e| anyhow!("backfill block {h} through {tip_h}: {e}"))?;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -1905,6 +2017,7 @@ impl Follower {
                     bail!("layers did not finish the backfill in 30 min");
                 }
                 while let Ok(ev) = self.rx.try_recv() {
+                    ensure!(!self.shared.stopping(), "follower stopped");
                     match ev {
                         NEv::Chits { chain, .. } | NEv::Put { chain, .. } | NEv::Failed { chain, .. } if chain == self.o.chain => {}
                         e => self.on_net(e),
@@ -2047,6 +2160,76 @@ mod tests {
         s.push_str(&format!("sha256 {sum}\n"));
         let _ = std::fs::remove_dir_all(dir);
         PChain::open(dir, s.as_bytes()).unwrap()
+    }
+
+    fn scripted_opts(dir: std::path::PathBuf) -> Opts {
+        let seed = p_at(&dir, 100).snapshot_text().into_bytes();
+        Opts {
+            dir, chain: Network::Fuji.c_chain(), discovery: false, log: false, net_log: false,
+            dq_log: false, p_snapshot: Some(seed), sched: None, name_accepted: true,
+            p_beacons: Some(vec![NodeId([3; 20])]),
+        }
+    }
+
+    #[test]
+    fn requested_stop_during_bootstrap_joins_without_publishing_a_tip() {
+        use node::layers::Feed;
+        let dir = std::env::temp_dir().join(format!("follower-stop-{}", std::process::id()));
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut poll = BootPoll::new(P_CHAIN, vec![(NodeId([3; 20]), 1)], 1, P_BOOT_LO, P_BOOT_HI);
+        poll.start(&NoWire, &mut Rng::from_time());
+        assert!(poll.restart);
+        let (mut feed, _, _) = crate::start_on(scripted_opts(dir.clone()), Arc::new(NoWire), rx).unwrap();
+        feed.resume(11, false);
+        std::thread::sleep(Duration::from_millis(35));
+        feed.stop().unwrap();
+        assert!(!dir.join("p-tip.txt").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn distinct_wrappers_share_an_inner_hash_and_repeats_are_silent() {
+        #[derive(Default)]
+        struct Events(std::sync::Mutex<Vec<(&'static str, BlockInfo)>>);
+        impl crate::Observer for Events {
+            fn seen(&self, b: BlockInfo) { self.0.lock().unwrap().push(("seen", b)); }
+            fn verified(&self, b: BlockInfo, ok: bool) {
+                assert!(!ok);
+                self.0.lock().unwrap().push(("invalid", b));
+            }
+            fn preference(&self, b: BlockInfo) { self.0.lock().unwrap().push(("preferred", b)); }
+        }
+        let events = Arc::new(Events::default());
+        let shared = Arc::new(Shared { observer: Some(events.clone()), ..Shared::default() });
+        let dir = std::env::temp_dir().join(format!("follower-seen-{}", std::process::id()));
+        let (_, rx) = std::sync::mpsc::channel();
+        let (_, cmd) = std::sync::mpsc::channel();
+        let (out, _) = std::sync::mpsc::channel();
+        let (_, vrx) = std::sync::mpsc::channel();
+        let mut f = Follower::new(scripted_opts(dir.clone()), Arc::new(NoWire), rx, out, vrx, cmd, shared.clone()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../sae/testdata/fuji_3ad7a8e.json")).unwrap();
+        let h = sae::header::CHeader::from_json(&v).unwrap();
+        let inner = sae::header::encode_block(&h, &[], 0, &[]);
+        let mut parent = parse_c(wrap_ph(999, 100, &inner), 9, 0).unwrap();
+        (parent.id, parent.height, parent.eth, parent.st) = (Id([7; 32]), h.number - 1, h.parent_hash, St::Accepted);
+        let tip = parent.info(false);
+        let la = (sid(parent.id), parent.height);
+        f.env.last_acc = (parent.id, parent.height);
+        f.env.blocks.insert(parent.id, parent);
+        f.engine = Some(Engine::start(&mut f.env, snowman::DEFAULT_PARAMETERS, la, 1, vec![snowman::NodeId([3; 20])]).unwrap());
+        f.env.set_preference(&la.0);
+        let mut expected = vec![("preferred", tip)];
+        for ts in [1000, 1001] {
+            let raw = wrap_ph(ts, 100, &inner);
+            let info = parse_c(raw.clone(), 9, 0).unwrap().info(false);
+            expected.extend([("seen", info), ("invalid", info)]);
+            for _ in 0..2 {
+                f.on_net(NEv::Put { from: NodeId([3; 20]), chain: f.o.chain, req_id: 1, block: raw.clone(), recv_ns: 9, rtt_ns: 0 });
+            }
+        }
+        assert_eq!(*events.0.lock().unwrap(), expected);
+        shared.stop();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A C block naming a P height above ours: one check and one VERIFY FAIL,

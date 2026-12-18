@@ -26,7 +26,10 @@ impl Branch<'_> {
                     }
                     let mut value = Vec::with_capacity(33);
                     storage_leaf(&mut value, &v);
-                    ops.push(BatchOp::Put { key: Box::new(slot_key(&a, &k)), value: value.into_boxed_slice() });
+                    ops.push(BatchOp::Put {
+                        key: Box::new(slot_key(&a, &k)),
+                        value: value.into_boxed_slice(),
+                    });
                     self.slots.advance();
                     continue;
                 }
@@ -41,7 +44,10 @@ impl Branch<'_> {
             }
             let mut value = Vec::with_capacity(112);
             account_leaf(&mut value, &r.acct, &r.storage_root, true);
-            ops.push(BatchOp::Put { key: Box::new(r.hash), value: value.into_boxed_slice() });
+            ops.push(BatchOp::Put {
+                key: Box::new(r.hash),
+                value: value.into_boxed_slice(),
+            });
             self.owner = Some(r.hash);
         }
         Ok(())
@@ -55,7 +61,11 @@ fn import(base: &Base, codes: &HashSet<H256>, db: &dyn DynDb) -> Result<()> {
         let mut key = [0; 32];
         key[0] = nibble << 4;
         let start = base.acct_lower_bound(&key)?;
-        branches.push(Branch { owners: start..end, slots: base.slot_cursor_at(&key, &[0; 32])?, owner: None });
+        branches.push(Branch {
+            owners: start..end,
+            slots: base.slot_cursor_at(&key, &[0; 32])?,
+            owner: None,
+        });
         end = start;
     }
     let total = base.h.n_accounts + base.h.n_slots;
@@ -92,7 +102,11 @@ fn import(base: &Base, codes: &HashSet<H256>, db: &dyn DynDb) -> Result<()> {
 
 fn check_root(what: &str, want: H256, got: H256) -> Result<()> {
     if want != got {
-        return Err(Error::RootMismatch { what: what.into(), want, got });
+        return Err(Error::RootMismatch {
+            what: what.into(),
+            want,
+            got,
+        });
     }
     Ok(())
 }
@@ -105,12 +119,22 @@ impl Store {
         if !h.five_fields || !matches!(h.network_id, 1 | 5) || h.height == 0 || h.block_hash == [0; 32] {
             return Err(Error::Invalid("need a C-Chain base with five-field accounts".into()));
         }
-        let mut tip = Block { height: h.height, hash: h.block_hash, root: h.state_root, delta_len: 0 };
+        let mut tip = Block {
+            height: h.height,
+            hash: h.block_hash,
+            root: h.state_root,
+            delta_len: 0,
+        };
         for (root, w) in after {
             if w.height != tip.height + 1 || w.block_hash == [0; 32] {
                 return corrupt("non-contiguous checkpoint writes");
             }
-            tip = Block { height: w.height, hash: w.block_hash, root: *root, delta_len: 0 };
+            tip = Block {
+                height: w.height,
+                hash: w.block_hash,
+                root: *root,
+                delta_len: 0,
+            };
         }
         fs::DirBuilder::new().mode(0o700).create(dir)?;
         let lock = File::open(dir)?;
@@ -141,29 +165,23 @@ impl Store {
         let path = dir.join("firewood");
         // A bulk revision contains a full batch of records. Keep only a few during import.
         let config = |create| {
-            DbConfig::builder().create_if_missing(create).manager(RevisionManagerConfig::builder().max_revisions(3).build()).build()
+            DbConfig::builder()
+                .create_if_missing(create)
+                .manager(RevisionManagerConfig::builder().max_revisions(3).build())
+                .build()
         };
         let db = firewood::open(&path, Ethereum, config(true))?;
         import(base, &hashes, &*db)?;
         drop(hashes);
-        if after.is_empty() {
-            db.close()?;
-        } else {
-            let mut fw = Wood {
-                view: db.revision(h.state_root.into())?,
-                db,
-                seed: tip,
-                revisions: VecDeque::from([h.height]),
-                codes: Codes::open(dir, code_bytes, true)?,
-                sealed: VecDeque::new(),
-                _lock: lock.try_clone()?,
-            };
-            for (want, w) in after {
-                fw.apply(w, None, Some(*want))?;
-            }
-            fw.close()?;
-            fs::remove_file(dir.join("code.delta"))?;
+        for (want, w) in after {
+            let mut ov = Overlay::default();
+            Wood::stage(&mut ov, w)?;
+            let view = db.revision(root(db.root_hash())?.into())?;
+            let proposal = db.propose(Wood::batch(&view, &ov)?)?;
+            check_root("converted tail", *want, root(proposal.root_hash())?)?;
+            proposal.commit()?;
         }
+        db.close()?;
         File::open(path.join("firewood.db"))?.sync_all()?;
         wal::sync_dir(&path)?;
         let db = firewood::open(&path, Ethereum, config(false))?;

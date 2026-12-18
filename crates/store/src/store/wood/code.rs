@@ -1,21 +1,32 @@
-//! The immutable seed and new contracts use the same hash | u32 BE length | bytes format.
-//! Keep offsets instead of a second copy of all bytecode in RAM or on disk.
-
+//! Immutable seed plus verified additions, both [hash, u32 BE length, bytes].
+//! Only offsets stay in RAM. A view's byte limit excludes later deployments.
 use crate::{corrupt, keccak::keccak256, Error, Result, EMPTY_CODE, H256};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 const MAX_CODE: usize = 1 << 24;
+
+#[derive(Clone, Copy)]
+struct Entry {
+    seed: bool,
+    pos: u64,
+    len: u32,
+}
+
+impl Entry {
+    fn visible(self, end: u64) -> bool {
+        self.seed || self.pos + u64::from(self.len) <= end
+    }
+}
 
 pub(super) struct Codes {
     seed: File,
     delta: File,
-    index: HashMap<H256, (bool, u64, u32)>,
-    pub(super) len: u64,
+    index: RwLock<HashMap<H256, Entry>>,
 }
 
 pub(super) fn check(hash: &H256, code: &[u8]) -> Result<()> {
@@ -33,7 +44,7 @@ pub(super) fn write(out: &mut impl Write, hash: &H256, code: &[u8]) -> Result<()
 }
 
 impl Codes {
-    pub(super) fn open(dir: &Path, bytes: u64, create: bool) -> Result<Self> {
+    pub(super) fn open(dir: &Path, bytes: u64, end: u64) -> Result<Self> {
         let seed = File::open(dir.join("code.bin"))?;
         if seed.metadata()?.len() != bytes {
             return corrupt("Firewood seed code.bin size");
@@ -42,115 +53,117 @@ impl Codes {
         if path.is_symlink() {
             return corrupt("code.delta must be private");
         }
-        let delta = OpenOptions::new().create(create).append(true).read(true).open(path)?;
+        let delta = OpenOptions::new().create(end == 0).append(true).read(true).open(path)?;
         if std::os::unix::fs::MetadataExt::nlink(&delta.metadata()?) != 1 {
             return corrupt("code.delta must be private");
         }
-        let mut codes = Self { seed, delta, index: HashMap::new(), len: 0 };
-        codes.scan(true)?;
-        codes.scan(false)?;
-        codes.len = codes.delta.metadata()?.len();
+        let len = delta.metadata()?.len();
+        if len < end {
+            return corrupt("code.delta shorter than Firewood checkpoint");
+        }
+        let mut codes = Self {
+            seed,
+            delta,
+            index: RwLock::default(),
+        };
+        codes.scan(true, bytes)?;
+        codes.scan(false, end)?;
+        if len > end {
+            codes.delta.set_len(end)?;
+            codes.delta.sync_data()?;
+        }
         Ok(codes)
     }
 
-    fn scan(&mut self, seed: bool) -> Result<()> {
+    fn scan(&mut self, seed: bool, end: u64) -> Result<()> {
         let f = if seed { &self.seed } else { &self.delta };
-        let end = f.metadata()?.len();
         let mut r = BufReader::with_capacity(1 << 20, f);
         let mut pos = 0;
         let mut code = Vec::new();
+        let index = self.index.get_mut().unwrap();
         while end - pos >= 36 {
             let mut hash = [0; 32];
             let mut n = [0; 4];
             r.read_exact(&mut hash)?;
             r.read_exact(&mut n)?;
-            let n = u32::from_be_bytes(n);
-            if n as usize > MAX_CODE {
-                return corrupt(format!("oversize bytecode at {pos}"));
+            let len = u32::from_be_bytes(n);
+            if len as usize > MAX_CODE || end - pos < 36 + u64::from(len) {
+                return corrupt(format!("invalid bytecode length at {pos}"));
             }
-            if end - pos < 36 + u64::from(n) {
-                break;
-            }
-            code.resize(n as usize, 0);
+            code.resize(len as usize, 0);
             r.read_exact(&mut code)?;
             if keccak256(&code) != hash {
                 return corrupt(format!("bytecode hash at {pos}"));
             }
-            if self.index.insert(hash, (seed, pos + 36, n)).is_some() {
+            if index
+                .insert(
+                    hash,
+                    Entry {
+                        seed,
+                        pos: pos + 36,
+                        len,
+                    },
+                )
+                .is_some()
+            {
                 return corrupt(format!("duplicate bytecode at {pos}"));
             }
-            pos += 36 + u64::from(n);
+            pos += 36 + u64::from(len);
         }
         if pos != end {
-            if seed {
-                return corrupt(format!("truncated code.bin at {pos}"));
-            }
-            // New code is synced before the block WAL. An incomplete append has no commit.
-            f.set_len(pos)?;
-            f.sync_data()?;
+            return corrupt(format!("truncated bytecode at {pos}"));
         }
         Ok(())
     }
 
-    pub(super) fn verify(&self, codes: &[(H256, Vec<u8>)], end: &mut u64) -> Result<()> {
-        for (hash, code) in codes {
-            check(hash, code)?;
-            let Some(&(seed, pos, n)) = self.index.get(hash) else {
-                return corrupt("WAL bytecode missing from code.delta");
-            };
-            if !seed {
-                *end = (*end).max(pos + u64::from(n));
-            }
-        }
-        Ok(())
+    pub(super) fn contains(&self, hash: &H256) -> bool {
+        *hash == EMPTY_CODE || self.index.read().unwrap().contains_key(hash)
     }
 
-    // A crash between the code sync and WAL append must not hide new code from re-execution.
-    pub(super) fn recover(&mut self, end: u64) -> Result<()> {
-        if end > self.len {
-            return corrupt("code.delta shorter than recovery anchor");
-        }
-        if end < self.len {
-            self.index.retain(|_, (seed, pos, n)| *seed || *pos + u64::from(*n) <= end);
-            self.delta.set_len(end)?;
-            self.delta.sync_data()?;
-            self.len = end;
-        }
-        Ok(())
+    pub(super) fn hashes(&self, end: u64) -> Vec<H256> {
+        self.index
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(_, e)| e.visible(end))
+            .map(|(h, _)| *h)
+            .collect()
     }
 
-    pub(super) fn hashes(&self) -> impl Iterator<Item = &H256> {
-        self.index.keys()
-    }
-
-    pub(super) fn get(&self, hash: &H256) -> Result<Option<Arc<[u8]>>> {
+    pub(super) fn get(&self, hash: &H256, end: u64) -> Result<Option<Arc<[u8]>>> {
         if *hash == EMPTY_CODE {
             return Ok(Some(Arc::from([])));
         }
-        let Some(&(seed, pos, n)) = self.index.get(hash) else { return Ok(None) };
-        let f = if seed { &self.seed } else { &self.delta };
-        let mut code = vec![0; n as usize];
-        f.read_exact_at(&mut code, pos)?;
+        let entry = self.index.read().unwrap().get(hash).copied();
+        let Some(e) = entry.filter(|e| e.visible(end)) else {
+            return Ok(None);
+        };
+        let f = if e.seed { &self.seed } else { &self.delta };
+        let mut code = vec![0; e.len as usize];
+        f.read_exact_at(&mut code, e.pos)?;
         check(hash, &code)?;
         Ok(Some(code.into()))
     }
 
-    pub(super) fn insert(&mut self, codes: &[(H256, Vec<u8>)]) -> Result<()> {
+    pub(super) fn append(&self, codes: &HashMap<H256, Arc<[u8]>>, mut pos: u64) -> Result<u64> {
         if codes.is_empty() {
-            return Ok(());
+            return Ok(pos);
         }
-        let mut pos = self.len;
-        for (hash, code) in codes {
-            if !self.index.contains_key(hash) {
-                write(&mut self.delta, hash, code)?;
-                self.index.insert(*hash, (false, pos + 36, code.len() as u32));
-                pos += 36 + code.len() as u64;
-            }
+        let mut entries = Vec::with_capacity(codes.len());
+        for (&hash, code) in codes {
+            write(&mut &self.delta, &hash, code)?;
+            entries.push((
+                hash,
+                Entry {
+                    seed: false,
+                    pos: pos + 36,
+                    len: code.len() as u32,
+                },
+            ));
+            pos += 36 + code.len() as u64;
         }
-        if self.len != pos {
-            self.delta.sync_data()?;
-            self.len = pos;
-        }
-        Ok(())
+        self.delta.sync_data()?;
+        self.index.write().unwrap().extend(entries);
+        Ok(pos)
     }
 }

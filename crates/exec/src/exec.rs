@@ -204,11 +204,11 @@ pub struct BlockResult {
 
 /// The receipts trie root of a block's tx results in order (EMPTY_ROOT_HASH
 /// for none).
-pub fn receipts_root(txs: &[TxResult]) -> B256 {
+pub fn receipts_root<T: std::borrow::Borrow<TxResult>>(txs: &[T]) -> B256 {
     if txs.is_empty() {
         return alloy_trie::EMPTY_ROOT_HASH;
     }
-    alloy_trie::root::ordered_trie_root_with_encoder(txs, |t, buf| t.receipt.encode_2718(buf))
+    alloy_trie::root::ordered_trie_root_with_encoder(txs, |t, buf| t.borrow().receipt.encode_2718(buf))
 }
 
 /// ethparams.TxGas: the miner stops once less than this is left in the pool.

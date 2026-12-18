@@ -32,6 +32,7 @@ pub struct BootPoll {
     ma: Majority,
     /// the accepted blocks of the last finished poll
     pub done: Option<Vec<Id>>,
+    pub(crate) restart: bool,
     pub rounds: u32,
     pub log: Vec<String>,
 }
@@ -48,7 +49,7 @@ impl BootPoll {
     pub fn new(chain: Id, beacons: Vec<(NodeId, u64)>, k: usize, req_lo: u32, req_hi: u32) -> BootPoll {
         let total: u64 = beacons.iter().map(|b| b.1).sum();
         let sample_k = (k as u64).min(total) as usize;
-        BootPoll { chain, beacons, sample_k, req: req_lo, req_lo, req_hi, mi: Minority::default(), ma: Majority::default(), done: None, rounds: 0, log: vec![] }
+        BootPoll { chain, beacons, sample_k, req: req_lo, req_lo, req_hi, mi: Minority::default(), ma: Majority::default(), done: None, restart: false, rounds: 0, log: vec![] }
     }
 
     pub fn owns(&self, req: u32) -> bool {
@@ -58,6 +59,7 @@ impl BootPoll {
     /// startBootstrapping (bootstrapper.go:246)
     pub fn start(&mut self, net: &dyn Wire, rng: &mut Rng) {
         self.done = None;
+        self.restart = false;
         self.rounds += 1;
         let ws: Vec<(snowman::NodeId, u64)> = self.beacons.iter().map(|(n, w)| (s(n), *w)).collect();
         let frontier = match sample(&ws, self.sample_k, &mut |n| rng.below(n)) {
@@ -76,12 +78,12 @@ impl BootPoll {
             return;
         }
         self.req = if self.req >= self.req_hi { self.req_lo } else { self.req + 1 };
-        self.send_or_finish(net, rng);
+        self.send_or_finish(net);
     }
 
     /// sendBootstrappingMessagesOrFinish (bootstrapper.go:285), with the
     /// immediate failures of unsendable requests fed back in a loop.
-    fn send_or_finish(&mut self, net: &dyn Wire, rng: &mut Rng) {
+    fn send_or_finish(&mut self, net: &dyn Wire) {
         loop {
             let peers = self.mi.req.get_peers();
             if !peers.is_empty() {
@@ -116,7 +118,10 @@ impl BootPoll {
             }
             if acc.is_empty() {
                 self.log.push(format!("BOOT {} restart: no blocks accepted ({} potential)", crate::follower::short(&self.chain), potential.len()));
-                return self.start(net, rng);
+                // Return to the event loop on total peer loss. A synchronous
+                // restart here recurses forever if every request fails at once.
+                self.restart = true;
+                return;
             }
             self.log.push(format!("BOOT {} accepted by the beacon majority: {} of {} potential", crate::follower::short(&self.chain), acc.len(), potential.len()));
             self.done = Some(acc.iter().map(|i| Id(i.0)).collect());
@@ -125,24 +130,24 @@ impl BootPoll {
     }
 
     /// AcceptedFrontier (:325) or GetAcceptedFrontierFailed (:341, `id` None)
-    pub fn on_frontier(&mut self, net: &dyn Wire, rng: &mut Rng, from: NodeId, req: u32, id: Option<Id>) {
+    pub fn on_frontier(&mut self, net: &dyn Wire, _rng: &mut Rng, from: NodeId, req: u32, id: Option<Id>) {
         if req != self.req || self.done.is_some() {
             return;
         }
         let v: Vec<snowman::Id> = id.map(|i| snowman::Id(i.0)).into_iter().collect();
         if self.mi.record_opinion(&s(&from), &v) {
-            self.send_or_finish(net, rng);
+            self.send_or_finish(net);
         }
     }
 
     /// Accepted (:357) or GetAcceptedFailed (:373, `ids` None)
-    pub fn on_accepted(&mut self, net: &dyn Wire, rng: &mut Rng, from: NodeId, req: u32, ids: Option<&[Id]>) {
+    pub fn on_accepted(&mut self, net: &dyn Wire, _rng: &mut Rng, from: NodeId, req: u32, ids: Option<&[Id]>) {
         if req != self.req || self.done.is_some() {
             return;
         }
         let v: Vec<snowman::Id> = ids.unwrap_or(&[]).iter().map(|i| snowman::Id(i.0)).collect();
         match self.ma.record_opinion(&s(&from), &v) {
-            Ok(true) => self.send_or_finish(net, rng),
+            Ok(true) => self.send_or_finish(net),
             Ok(false) => {}
             Err(e) => self.log.push(format!("BOOT {} majority: {e}", crate::follower::short(&self.chain))),
         }
