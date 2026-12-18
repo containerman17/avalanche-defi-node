@@ -102,7 +102,7 @@ struct Inner {
     lock: File,
 }
 
-fn calendar_week(timestamp: u64) -> u64 {
+pub fn calendar_week(timestamp: u64) -> u64 {
     // The Unix epoch began on Thursday.
     (timestamp / 86_400 + 3) / 7
 }
@@ -162,6 +162,16 @@ impl History {
 
     pub fn head(&self) -> Option<(u64, Hash)> {
         self.weeks().last().map(|w| (w.range.last, w.tip.hash))
+    }
+
+    /// Export one complete range while the writer is paused. Ingesting the sorted
+    /// view preserves undo and indexes, including the final journal-only rows.
+    pub fn compact_week(&self, first: u64, dir: &Path) -> Result<()> {
+        let _guard = self.0.writer.lock().unwrap();
+        let weeks = self.weeks();
+        let week = find(&weeks, first).context("unknown week")?;
+        ensure!(week.range.first == first, "not the beginning of a week");
+        week.compact_copy(dir)
     }
 
     /// Call after bytecode sync, before Firewood commit. An error must stop

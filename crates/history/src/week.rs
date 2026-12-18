@@ -105,6 +105,31 @@ fn sorted_validators(b: &Block) -> Result<Arc<Validators>> {
 }
 
 impl Week {
+    pub fn compact_copy(&self, path: &Path) -> Result<()> {
+        fs::create_dir(path)?;
+        {
+            let (_db, table) = open_store(path, true)?;
+            let mut target = table.start_ingestion()?;
+            for item in self.table.iter() {
+                let (key, value) = item.into_inner()?;
+                target.write(key, value)?;
+            }
+            target.finish()?;
+        }
+        let out = Self::open(path.to_path_buf(), self.range.first)?;
+        ensure!(
+            out.range.last == self.range.last && out.tip.id == self.tip.id,
+            "compacted week head mismatch"
+        );
+        let mut copy = out.table.iter();
+        for original in self.table.iter() {
+            let row = copy.next().context("missing row in compacted week")?;
+            ensure!(row.into_inner()? == original.into_inner()?, "compacted week row mismatch");
+        }
+        ensure!(copy.next().is_none(), "extra row in compacted week");
+        Ok(())
+    }
+
     pub fn create(path: &Path, b: &Block, receipts: &[Receipt], changes: &[Change]) -> Result<()> {
         let (db, table) = open_store(path, true)?;
         let validators = sorted_validators(b)?;

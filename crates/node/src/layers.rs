@@ -299,12 +299,17 @@ impl Chain<'_> {
         Ok(())
     }
 
-    fn accept(&mut self, height: u64, hash: B256) -> Result<()> {
+    fn accept(
+        &mut self,
+        height: u64,
+        hash: B256,
+        after: &mut impl FnMut(u64, u64) -> Result<bool>,
+    ) -> Result<bool> {
         if height <= self.store.height() {
             if let Some(known) = self.hashes.known.borrow().get(&height) {
                 ensure!(*known == hash, "conflicting final block {height}");
             }
-            return Ok(());
+            return Ok(false);
         }
         let mut path = Vec::new();
         let mut cursor = hash;
@@ -321,7 +326,11 @@ impl Chain<'_> {
             "invalid acceptance height"
         );
         for l in path.into_iter().rev() {
+            let parent = l.parent_time;
             self.persist(l)?;
+            if after(parent, self.header.time)? {
+                return Ok(true);
+            }
         }
         // Surviving proposals must be rebased after their old parent was committed.
         let mut candidates: Vec<_> = self.layers.drain().map(|(_, l)| l).collect();
@@ -342,7 +351,7 @@ impl Chain<'_> {
             l.spec = Some(spec);
             self.layers.insert(l.block.hash, l);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -404,13 +413,25 @@ pub fn replay(
 }
 
 pub fn follow(store: &mut Store, net: Net, feed: &mut dyn Feed, events: &dyn Events) -> Result<()> {
+    follow_until(store, net, feed, events, |_, _| Ok(false)).map(drop)
+}
+
+/// Stop at the first requested finalized block, including inside a multi-block
+/// acceptance. The caller can reopen its checkpoint and resume from there.
+pub fn follow_until(
+    store: &mut Store,
+    net: Net,
+    feed: &mut dyn Feed,
+    events: &dyn Events,
+    mut after: impl FnMut(u64, u64) -> Result<bool>,
+) -> Result<bool> {
     ensure!(
         store.is_firewood() && store.config().network_id == net.config().network_id as u64,
         "expected a matching Firewood checkpoint"
     );
     let mut queued = VecDeque::new();
     let Some((header, clock, hashes)) = seed(store, feed, events, &mut queued)? else {
-        return Ok(());
+        return Ok(false);
     };
     let mut chain = new_chain(store, net, events, header, clock, hashes);
     while !STOP.load(Ordering::Relaxed) {
@@ -432,12 +453,16 @@ pub fn follow(store: &mut Store, net: Net, feed: &mut dyn Feed, events: &dyn Eve
                     chain.layers.clear();
                     let exec = chain.execute(b.clone());
                     events.backfill_verified(&b, exec.is_ok());
+                    let parent = chain.header.time;
                     let result = exec.and_then(|item| chain.persist(item));
                     feed.verified(
                         hash,
                         result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")),
                     );
                     result?;
+                    if after(parent, chain.header.time)? {
+                        return Ok(true);
+                    }
                 } else {
                     ensure!(chain.layers.len() < 256, "too many unfinalized candidates");
                     match chain.execute(b) {
@@ -451,11 +476,15 @@ pub fn follow(store: &mut Store, net: Net, feed: &mut dyn Feed, events: &dyn Eve
                     }
                 }
             }
-            Event::Accepted(a) => chain.accept(a.height, a.hash)?,
+            Event::Accepted(a) => {
+                if chain.accept(a.height, a.hash, &mut after)? {
+                    return Ok(true);
+                }
+            }
             Event::Connected { .. } => chain.layers.clear(),
             Event::Fatal(e) => bail!("follower: {e}"),
             _ => {}
         }
     }
-    Ok(())
+    Ok(false)
 }

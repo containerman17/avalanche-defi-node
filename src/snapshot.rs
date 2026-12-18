@@ -1,5 +1,8 @@
-//! Stopped releases. A standalone copy recovers only the private staging
-//! directory. The low-space publisher opens the stopped database in place.
+//! Independent checkpoints and continuous history. A release becomes visible
+//! only after every selected object and the checkpoint's archive anchor verify.
+mod outbound;
+pub use outbound::Outbound;
+
 use anyhow::{ensure, Context, Result};
 use history::{History, WeekRange};
 use sae::{
@@ -16,6 +19,9 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+pub const MAINNET_CATALOG: &str =
+    "https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/catalog.json";
 
 const STATE: &[&str] = &[
     "checkpoint.json",
@@ -153,7 +159,7 @@ fn check_parent(history: &History, seed: &Seed, first: u64) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Asset {
     path: String,
@@ -161,7 +167,7 @@ struct Asset {
     sha256: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Week {
     first: u64,
@@ -170,9 +176,11 @@ struct Week {
     last_timestamp: u64,
     predecessor: Asset,
     files: Vec<Asset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    packed: Option<Asset>,
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Checkpoint {
     network: u64,
@@ -182,13 +190,59 @@ struct Checkpoint {
     p_height: Option<u64>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     version: u32,
     state: Checkpoint,
     files: Vec<Asset>,
     weeks: Vec<Week>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    version: u32,
+    snapshots: Vec<Manifest>,
+    weeks: Vec<Week>,
+}
+
+impl Catalog {
+    fn release(self, archive: bool) -> Result<Manifest> {
+        ensure!(self.version == 2, "unsupported catalog");
+        let mut previous = 0;
+        for snapshot in &self.snapshots {
+            ensure!(
+                snapshot.version == 1
+                    && snapshot.weeks.is_empty()
+                    && snapshot.state.network == 1
+                    && snapshot.state.height > previous,
+                "invalid checkpoint sequence"
+            );
+            snapshot.validate()?;
+            previous = snapshot.state.height;
+        }
+        let limit = if archive {
+            self.weeks
+                .last()
+                .context("no sealed history in catalog")?
+                .last
+        } else {
+            u64::MAX
+        };
+        let mut chosen = self
+            .snapshots
+            .into_iter()
+            .rev()
+            .find(|m| m.state.height <= limit)
+            .context("no checkpoint covered by published history")?;
+        chosen.version = 2;
+        if archive {
+            chosen.weeks = self.weeks;
+        }
+        chosen.validate()?;
+        Ok(chosen)
+    }
 }
 
 fn p_file(height: u64) -> String {
@@ -255,6 +309,10 @@ fn check_head(history: &History, state: &Checkpoint) -> Result<()> {
         "archive and Firewood must be at the same finalized block before release"
     );
     Ok(())
+}
+
+fn packed_path(first: u64, last: u64) -> String {
+    format!("history/{first}-{last}.bin")
 }
 
 fn week_path(first: u64) -> String {
@@ -364,8 +422,18 @@ fn sync_tree(dir: &Path) -> Result<()> {
 }
 
 fn staged(out: &Path, populate: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    stage_into(out, false, populate)
+}
+
+fn stage_into(
+    out: &Path,
+    allow_empty: bool,
+    populate: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     ensure!(
-        !out.try_exists()?,
+        !out.is_symlink()
+            && (!out.try_exists()?
+                || (allow_empty && out.is_dir() && fs::read_dir(out)?.next().is_none())),
         "destination {} already exists",
         out.display()
     );
@@ -460,6 +528,7 @@ fn make_weeks(db: &Path, source: &Path, dir: &Path, state: &Checkpoint) -> Resul
             last_timestamp,
             predecessor: describe(dir, context_path(first))?,
             files,
+            packed: None,
         });
     }
     Ok(weeks)
@@ -521,7 +590,7 @@ fn export(db: &Path, out: &Path, copy: bool) -> Result<()> {
 impl Manifest {
     fn validate(&self) -> Result<()> {
         ensure!(
-            self.version == 1 && matches!(self.state.network, 1 | 5),
+            matches!(self.version, 1 | 2) && matches!(self.state.network, 1 | 5),
             "unsupported release"
         );
         let mut allowed: BTreeSet<_> = state_files(self.state.p_height).into_iter().collect();
@@ -533,6 +602,7 @@ impl Manifest {
             );
         }
         ensure!(allowed.is_empty(), "missing state files");
+
         let mut prev: Option<&Week> = None;
         for w in &self.weeks {
             ensure!(
@@ -544,6 +614,29 @@ impl Manifest {
                     p.last.checked_add(1) == Some(w.first) && p.last_timestamp <= w.first_timestamp,
                     "non-contiguous archive"
                 );
+            }
+            if self.version == 2 {
+                let week = history::calendar_week(w.first_timestamp);
+                ensure!(
+                    history::calendar_week(w.last_timestamp) == week
+                        && prev.is_none_or(|p| history::calendar_week(p.last_timestamp) < week),
+                    "invalid weekly block times"
+                );
+                let packed = w.packed.as_ref().context("missing week object")?;
+                let len = w
+                    .files
+                    .iter()
+                    .try_fold(w.predecessor.bytes, |n, f| n.checked_add(f.bytes))
+                    .context("oversized week")?;
+                ensure!(
+                    packed.bytes == len
+                        && packed.sha256.len() == 64
+                        && packed.sha256.bytes().all(|c| c.is_ascii_hexdigit())
+                        && packed.path == packed_path(w.first, w.last),
+                    "bad week object"
+                );
+            } else {
+                ensure!(w.packed.is_none(), "unexpected week object");
             }
             prev = Some(w);
             let prefix = format!("{}/", week_path(w.first));
@@ -570,7 +663,11 @@ impl Manifest {
             );
         }
         if let Some(w) = prev {
-            ensure!(w.last == self.state.height, "incomplete archive tail");
+            let h = self.state.height;
+            ensure!(
+                self.weeks[0].first - 1 <= h && h <= w.last && (self.version == 2 || h == w.last),
+                "checkpoint outside the published archive"
+            );
         }
         Ok(())
     }
@@ -598,7 +695,9 @@ impl Manifest {
             start < self.weeks.len(),
             "--from is later than the published head"
         );
-        Ok(&self.weeks[start..])
+        // An older checkpoint may need an earlier week for local replay.
+        let bridge = self.weeks.partition_point(|w| w.last <= self.state.height);
+        Ok(&self.weeks[start.min(bridge)..])
     }
 }
 
@@ -666,9 +765,20 @@ impl<'a> Source<'a> {
         let mut hash = Sha256::new();
         // A large public checkpoint can outlive an individual HTTP connection.
         // Only resume a partial transfer. Keep hashing the same byte stream.
+        if asset.bytes >= 1 << 20 {
+            eprintln!("downloading {} ({} bytes)", asset.path, asset.bytes);
+        }
         let mut retries = 0;
         'download: loop {
-            let mut input = self.reader(Some(&asset.path), total)?;
+            let mut input = match self.reader(Some(&asset.path), total) {
+                Ok(reader) => reader,
+                Err(_) if self.web.is_some() && retries < 8 => {
+                    retries += 1;
+                    std::thread::sleep(Duration::from_secs(retries));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             loop {
                 let n = match input.read(&mut data) {
                     Ok(0) if total == asset.bytes => break 'download,
@@ -695,30 +805,122 @@ impl<'a> Source<'a> {
     }
 }
 
+impl Week {
+    // The manifest lists byte lengths in concatenation order. Only the oldest
+    // requested week supplies the local BLOCKHASH and gas-clock window.
+    fn unpack(&self, source: &Source<'_>, root: &Path, first: bool) -> Result<()> {
+        let bundle = self.packed.as_ref().context("unpacked week")?;
+        let name = "week.download";
+        source.fetch(root, bundle, name)?;
+        let mut input = File::open(root.join(name))?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        for entry in std::iter::once(&self.predecessor).chain(&self.files) {
+            let dest = if entry.path == self.predecessor.path {
+                CONTEXT
+            } else {
+                &entry.path
+            };
+            let mut out = if first || dest != CONTEXT {
+                let dest = root.join(dest);
+                fs::create_dir_all(dest.parent().unwrap())?;
+                Some(File::create_new(dest)?)
+            } else {
+                None
+            };
+            let mut hash = Sha256::new();
+            let mut left = entry.bytes;
+            while left > 0 {
+                let n = left.min(buf.len() as u64) as usize;
+                input.read_exact(&mut buf[..n])?;
+                if let Some(out) = out.as_mut() {
+                    out.write_all(&buf[..n])?;
+                }
+                hash.update(&buf[..n]);
+                left -= n as u64;
+            }
+            ensure!(
+                format!("{:x}", hash.finalize()) == entry.sha256,
+                "invalid week member {}",
+                entry.path
+            );
+        }
+        fs::remove_file(root.join(name))?;
+        Ok(())
+    }
+}
+
+fn check_anchor(history: &History, state: &Checkpoint) -> Result<()> {
+    let first = history.first().context("missing published week")?;
+    if state.height == first - 1 {
+        let b = history.block(first)?.context("missing first block")?;
+        ensure!(
+            store::hex(&b.parent_hash) == state.hash,
+            "wrong parent for published history"
+        );
+    } else {
+        let b = history
+            .block(state.height)?
+            .context("checkpoint not covered")?;
+        ensure!(
+            store::hex(&b.hash) == state.hash && store::hex(&b.root) == state.root,
+            "archive disagrees with published Firewood checkpoint"
+        );
+    }
+    Ok(())
+}
+
 /// Restore a local or HTTP(S) release, selecting whole weeks by UTC chain date.
 pub fn restore(db: &Path, manifest: &str, archive: bool, from: Option<&str>) -> Result<()> {
     let source = Source::new(manifest);
-    let manifest: Manifest =
-        serde_json::from_reader(std::io::BufReader::new(source.reader(None, 0)?))?;
-    manifest.validate()?;
+    ensure!(
+        !db.is_symlink()
+            && (!db.try_exists()? || (db.is_dir() && fs::read_dir(db)?.next().is_none())),
+        "restore requires a new or empty directory"
+    );
+    let value: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(
+        source.reader(None, 0)?.take(32 << 20),
+    ))?;
+    let manifest = if value["version"] == 2 {
+        serde_json::from_value::<Catalog>(value)?.release(archive)?
+    } else {
+        let m: Manifest = serde_json::from_value(value)?;
+        ensure!(m.version == 1, "unsupported manifest");
+        m.validate()?;
+        m
+    };
     let selected = manifest.select(archive, from)?;
-    staged(db, |dir| {
+    eprintln!(
+        "restoring checkpoint {} with {} history file(s)",
+        manifest.state.height,
+        selected.len()
+    );
+    stage_into(db, true, |dir| {
         for f in &manifest.files {
-            source.fetch(dir, f, &f.path)?;
+            let mut asset = f.clone();
+            if manifest.version == 2 {
+                asset.path = format!("{}/{}", manifest.state.height, f.path);
+            }
+            source.fetch(dir, &asset, &f.path)?;
         }
         ensure!(
             checkpoint(dir)? == manifest.state,
             "release checkpoint mismatch"
         );
         if let Some(start) = selected.first() {
-            source.fetch(dir, &start.predecessor, CONTEXT)?;
-            for week in selected {
-                for f in &week.files {
-                    source.fetch(dir, f, &f.path)?;
+            if manifest.version == 2 {
+                for week in selected {
+                    week.unpack(&source, dir, week.first == start.first)?;
+                }
+            } else {
+                source.fetch(dir, &start.predecessor, CONTEXT)?;
+                for week in selected {
+                    for f in &week.files {
+                        source.fetch(dir, f, &f.path)?;
+                    }
                 }
             }
             let history = History::open(dir.join("archive"))?;
-            check_head(&history, &manifest.state)?;
+            check_anchor(&history, &manifest.state)?;
             check_parent(&history, &context(dir)?, start.first)?;
             let actual = history.ranges();
             ensure!(actual.len() == selected.len(), "wrong archive week count");
@@ -739,6 +941,10 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn fixture(dir: &Path) -> Result<()> {
+        timed_fixture(dir, 345598)
+    }
+
+    fn timed_fixture(dir: &Path, origin: u64) -> Result<()> {
         use firewood_storage::NodeHashAlgorithm::Ethereum;
         fs::create_dir(dir)?;
         let db = firewood::open(
@@ -751,7 +957,7 @@ pub(crate) mod tests {
         let mut headers = BTreeMap::new();
         let mut parent = alloy_primitives::B256::ZERO;
         for n in 0..=3 {
-            let time = 345597 + n;
+            let time = if n <= 1 { origin - 1 + n } else { 345597 + n };
             let h = CHeader {
                 number: n,
                 parent_hash: parent,
@@ -764,7 +970,7 @@ pub(crate) mod tests {
                 parent_beacon_root: Some(Default::default()),
                 base_fee: Some(alloy_primitives::U256::from(u64::MAX)),
                 settled_height: Some(n.saturating_sub(1)),
-                settled_gas_unix: Some(time - 1),
+                settled_gas_unix: Some(if n == 2 { origin } else { time - 1 }),
                 settled_gas_numerator: Some(0),
                 settled_excess: Some(0),
                 ..Default::default()
@@ -831,6 +1037,91 @@ pub(crate) mod tests {
                 store::hex(&pc.last_id())
             ),
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn chain_time_outbound_and_independent_catalog_restore() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path();
+        let db = base.join("db");
+        let out = base.join("out");
+        timed_fixture(&db, 86400)?;
+        let mut queue = Outbound::open(&db, &out)?;
+        assert!(Outbound::open(&db, &out).is_err());
+        let history = History::open(db.join("archive"))?;
+        assert!(queue.resume(&history)?);
+        assert!(!queue.finalized(&history, 345598, 345599)?);
+        assert!(queue.finalized(&history, 345599, 345600)?);
+        drop(history);
+        queue.checkpoint()?;
+        drop(queue);
+
+        let file = out.join("history-2-2");
+        let week: Week = serde_json::from_reader(File::open(file.join("week.json"))?)?;
+        assert_eq!((week.first, week.last), (2, 2));
+        assert!(!out.join("history-3-3").exists());
+        let state = out.join("firewood-3");
+        assert!(!state.join("follower/private.key").exists());
+        assert!(!state.join("archive").exists());
+        let latest: Manifest = serde_json::from_reader(File::open(state.join(MANIFEST))?)?;
+        assert_eq!(latest.state.height, 3);
+        fs::rename(state, base.join("3"))?;
+        fs::rename(file.join("history"), base.join("history"))?;
+        fs::remove_dir_all(&file)?;
+        let mut again = Outbound::open(&db, &out)?;
+        assert!(!again.resume(&History::open(db.join("archive"))?)?);
+        assert!(!file.exists());
+        drop(again);
+
+        // Use the known equal state roots to reproduce a release anchored at H=1.
+        let seed = base.join("seed");
+        for name in state_files(latest.state.p_height) {
+            duplicate(&db, &seed, &name)?;
+        }
+        File::options()
+            .write(true)
+            .open(seed.join("firewood.heads"))?
+            .set_len(128)?;
+        create(&seed, &base.join("1"))?;
+        let old: Manifest = serde_json::from_reader(File::open(base.join("1/manifest.json"))?)?;
+        let catalog = Catalog {
+            version: 2,
+            snapshots: vec![old, latest.clone()],
+            weeks: vec![week.clone()],
+        };
+        let path = base.join("catalog.json");
+        serde_json::to_writer(File::create_new(&path)?, &catalog)?;
+        let src = path.to_str().unwrap();
+        let pruned = base.join("pruned");
+        fs::create_dir(&pruned)?;
+        restore(&pruned, src, false, None)?;
+        assert_eq!(checkpoint(&pruned)?.height, 3);
+        assert!(!pruned.join("archive").exists());
+        let archive = base.join("archive");
+        restore(&archive, src, true, None)?;
+        let mut store = store::Store::open(store::Config::existing(&archive)?)?;
+        assert_eq!(store.height(), 1);
+        let state = crate::server::State::new(
+            store.finalized(),
+            Some(History::open(archive.join("archive"))?),
+        )?;
+        let hub = crate::server::Hub::new(state, archive.clone());
+        hub.recover(&mut store, sae::net::Net::Mainnet)?;
+        assert_eq!(store.height(), 2);
+        drop(hub);
+        store.close()?;
+        assert!(Catalog {
+            version: 2,
+            snapshots: vec![latest],
+            weeks: vec![week]
+        }
+        .release(true)
+        .is_err());
+        fs::write(base.join("history/2-2.bin"), b"corrupt")?;
+        let bad = base.join("bad");
+        assert!(restore(&bad, src, true, None).is_err());
+        assert!(!bad.exists());
         Ok(())
     }
 

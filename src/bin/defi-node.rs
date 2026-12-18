@@ -4,7 +4,7 @@ use avalanche_defi_node::{
     server::{Hub, Listener, State},
     snapshot,
 };
-use node::layers::{follow, STOP};
+use node::layers::{follow_until, STOP};
 use sae::net::Net;
 use std::{env, fs, path::PathBuf, sync::atomic::Ordering::Relaxed};
 use store::{Config, Store};
@@ -12,7 +12,13 @@ use store::{Config, Store};
 const HELP: &str = "defi-node --db DIR [--socket PATH] [--archive [--from YYYY-MM-DD]]
           [--manifest PATH_OR_URL] [--net mainnet|fuji] [--allow-mainnet]
           [--p-snapshot PATH] [--quiet] [--serve-only] [--rpc IP:PORT]
-defi-node snapshot --db STOPPED_DIR --out NEW_DIR [--index-only]";
+          [--pause-node-and-copy-snapshots-to DIR]
+defi-node snapshot --db STOPPED_DIR --out NEW_DIR [--index-only]
+
+An empty mainnet directory downloads the public R2 catalog unless overridden.
+--pause-node-and-copy-snapshots-to requires an archive follower. Every three
+chain days it closes the node, including the socket and RPC, copies the
+checkpoint, then resumes. Completed UTC weeks are exported separately.";
 
 #[derive(Default)]
 struct Options {
@@ -20,6 +26,7 @@ struct Options {
     socket: PathBuf,
     rpc: Option<std::net::SocketAddr>,
     out: Option<PathBuf>,
+    outbound: Option<PathBuf>,
     index_only: bool,
     net: Option<Net>,
     allow: bool,
@@ -57,6 +64,7 @@ fn main() -> Result<()> {
             "--out" if export => opt.out = Some(value()?.into()),
             "--index-only" if export => opt.index_only = true,
             _ if export => bail!("unknown snapshot argument {arg}"),
+            "--pause-node-and-copy-snapshots-to" => opt.outbound = Some(value()?.into()),
             "--rpc" => opt.rpc = Some(value()?.parse()?),
             "--socket" => opt.socket = value()?.into(),
             "--net" => {
@@ -92,12 +100,19 @@ fn main() -> Result<()> {
         opt.archive || opt.from.is_none(),
         "--from requires --archive"
     );
+    ensure!(
+        opt.outbound.is_none() || (opt.archive && !opt.offline),
+        "--pause-node-and-copy-snapshots-to requires --archive and network follow"
+    );
     if !opt.db.join("checkpoint.json").try_exists()? {
         let manifest = opt
             .manifest
             .clone()
             .or_else(|| env::var("ADN_MANIFEST").ok())
-            .context("no checkpoint, supply --manifest PATH_OR_URL")?;
+            .or_else(|| {
+                (!matches!(opt.net, Some(Net::Fuji))).then(|| snapshot::MAINNET_CATALOG.to_owned())
+            })
+            .context("supply --manifest PATH_OR_URL for Fuji")?;
         snapshot::restore(&opt.db, &manifest, opt.archive, opt.from.as_deref())?;
     }
     let cfg = Config::existing(&opt.db)?;
@@ -125,22 +140,53 @@ fn main() -> Result<()> {
         libc::signal(libc::SIGINT, stop as *const () as usize);
         libc::signal(libc::SIGTERM, stop as *const () as usize);
     }
-    let mut db = Store::open(cfg)?;
-    let result = run(&mut db, &opt, net);
-    let close = db.close();
-    if let Err(e) = close {
-        bail!("Firewood close: {e}, run result: {result:?}");
+    let mut outbound = opt
+        .outbound
+        .as_deref()
+        .map(|dir| snapshot::Outbound::open(&opt.db, dir))
+        .transpose()?;
+    while !STOP.load(Relaxed) {
+        let mut db = Store::open(Config::existing(&opt.db)?)?;
+        let result = run(&mut db, &opt, net, outbound.as_mut());
+        if let Err(e) = db.close() {
+            bail!("Firewood close: {e}, run result: {result:?}");
+        }
+        if !result? || STOP.load(Relaxed) {
+            break;
+        }
+        let result = outbound
+            .as_mut()
+            .context("unexpected checkpoint request")?
+            .checkpoint();
+        if STOP.load(Relaxed) {
+            break;
+        }
+        result?;
     }
-    result
+    Ok(())
 }
 
-fn run(db: &mut Store, opt: &Options, net: Net) -> Result<()> {
+fn run(
+    db: &mut Store,
+    opt: &Options,
+    net: Net,
+    mut outbound: Option<&mut snapshot::Outbound>,
+) -> Result<bool> {
     let history = opt
         .archive
         .then(|| history::History::open(opt.db.join("archive")))
         .transpose()?;
     let state = State::new(db.finalized(), history)?;
     let hub = Hub::new(state, opt.db.clone());
+    if let Some(queue) = outbound.as_deref_mut() {
+        hub.recover(db, net)?;
+        if STOP.load(Relaxed) {
+            return Ok(false);
+        }
+        if queue.resume(hub.state.archive.as_ref().unwrap())? {
+            return Ok(true);
+        }
+    }
     let mut network = if opt.offline {
         None
     } else {
@@ -188,16 +234,23 @@ fn run(db: &mut Store, opt: &Options, net: Net) -> Result<()> {
         db.height(),
         opt.socket.display()
     );
-    hub.recover(db, net)?;
-    if let Some((feed, _, _)) = network.as_mut() {
-        let result = follow(db, net, feed, hub.as_ref());
-        let stopped = feed.stop();
-        result?;
-        stopped?;
-    } else {
-        while !STOP.load(Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+    if outbound.is_none() {
+        hub.recover(db, net)?;
     }
-    Ok(())
+    if let Some((feed, _, _)) = network.as_mut() {
+        let result = follow_until(db, net, feed, hub.as_ref(), |parent, now| {
+            match outbound.as_deref_mut() {
+                Some(queue) => queue.finalized(hub.state.archive.as_ref().unwrap(), parent, now),
+                None => Ok(false),
+            }
+        });
+        let stopped = feed.stop();
+        let due = result?;
+        stopped?;
+        return Ok(due);
+    }
+    while !STOP.load(Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(false)
 }

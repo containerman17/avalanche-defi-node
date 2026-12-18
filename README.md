@@ -2,20 +2,18 @@
 
 Rust Avalanche C-Chain state server for Linux. The native follower tracks P-Chain validators and C-Chain consensus. It executes SAE blocks locally, publishes finalized state through one Unix socket and can retain a weekly archive. Mainnet and Fuji only. The binary interface is in [src/wire.rs](src/wire.rs) and [src/server](src/server). The crate re-exports its component libraries.
 
-## Start from October 3, 2026
+## Start a mainnet node
 
-Build with Rust 1.100.1 or later. Use a new writable directory on a local SSD. The [Firewood fork](https://github.com/slippage-samurai/firewood/commit/10cca6e167fba63a7a3260d8b9647d9f01a655bf) uses format 9000. Never open shared or hard-linked files.
+Build with Rust 1.100.1 or later. Use a new or empty directory on a local SSD. The [Firewood fork](https://github.com/slippage-samurai/firewood/commit/10cca6e167fba63a7a3260d8b9647d9f01a655bf) uses format 9000. Never open shared or hard-linked files.
 
 ```sh
 cargo build --release --locked --bin defi-node
-base=https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000
-target/release/defi-node --db state --net mainnet --allow-mainnet \
-  --manifest "$base/96644300/manifest.json" --archive
+target/release/defi-node --db state --allow-mainnet --archive
 ```
 
-The [October 3 checkpoint](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/96644300/manifest.json) contains state at C-Chain height 96,644,300, bytecode and the P-Chain validator history needed to start recording at 96,644,301. Its manifest SHA-256 is `7cd9fd2d5234552ca847b2b98e7cf01d09db631ba4b5fb0c727f4a3aa6ed527f`. The client verifies the length and SHA-256 of each file against the manifest. Allow 65.44 GB for this seed, temporary space for the signed blocks (about 25.3 GB through December 18), and room for state and archive growth.
+An empty mainnet directory fetches the [public R2 catalog](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/catalog.json) automatically. Omit `--archive` to download only the newest restartable checkpoint. An archive takes the newest checkpoint covered by the published weeks and executes the remaining archived blocks locally before fetching missing blocks from peers. The first state is October 3, 2026 at height 96,644,300. Each history file covers a continuous range of finalized blocks. The initial file starts at 96,644,301. Checkpoints include Firewood, bytecode, gas and settlement data and P-Chain validator history.
 
-Omit `--archive` for a pruned node. For the newest published release, substitute `"$base/$(curl -fsS "$base/latest.txt")"` for the manifest URL. Restart an archive with `target/release/defi-node --db state --archive --allow-mainnet`. Clients can connect to `state/state.sock` during catch-up.
+The client checks file sizes and SHA-256 digests, verifies the restored state against its checkpoint and checks the history anchor before installing the database. Allow room for a checkpoint (initially about 66 GB), the signed-block cache during catch-up, the requested history and one temporary week file. A local checkpoint always takes precedence on restart. Clients can connect to `state/state.sock` during catch-up. Supply a trusted manifest explicitly for Fuji.
 
 ## Checkpoints and restarts
 
@@ -34,6 +32,14 @@ Omit `--from` for all available weeks. A date includes the covering week through
 Send SIGINT or SIGTERM and wait for exit. To prepare a local release from a stopped node with a saved P tip, run `target/release/defi-node snapshot --db state --out release`. Keep the manifest and its files together. The command does no uploading. The old R2 manifest below is for the offline converter only.
 
 On a publisher without space for a second copy, add `--index-only`. This opens and closes the stopped database in place. The output contains the manifest and week predecessor contexts. Upload the contexts from that output directory and only the listed data files from the stopped database. Keep the node stopped until those files have been copied and verified. Publish the manifest last. Never publish the whole node directory.
+
+## Produce snapshots on a dedicated archive
+
+Use `--archive --pause-node-and-copy-snapshots-to /path/to/outbound` on a dedicated publisher. Keep this directory separate from the database. Each three-day interval starts at the original archive predecessor's block time. At the first finalized block reaching each cutoff the node closes the follower, socket, RPC and Firewood. It copies a restartable `firewood-HEIGHT/` with a standalone manifest, then reopens and continues. A pending checkpoint delays the next copy until the consumer removes it.
+
+The first finalized block of the next Monday UTC week seals the preceding range. Its `history-FIRST-LAST/` contains `week.json` and one `history/FIRST-LAST.bin` with the predecessor context followed by the compacted database files in descriptor order. File lengths and digests are in the descriptor. Both schedules run during catch-up. Shutdown alone creates no snapshot.
+
+A separate consumer can take completed directories. Ignore dotfiles and preserve `.staged.json` across restarts. Upload each checkpoint under its numeric height and each history object at its listed path. Publish a version 2 catalog containing `snapshots` (standalone state manifests ordered by height) and `weeks` (continuous descriptors ordered by height) after verifying the objects. Preserve at least one checkpoint covered by the published weeks. Remove a staging directory only after confirming publication. The node needs no cloud credentials.
 
 ## Socket
 
