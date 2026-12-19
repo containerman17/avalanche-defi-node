@@ -13,11 +13,11 @@ target/release/defi-node --db state --allow-mainnet --archive
 
 An empty mainnet directory fetches the [public R2 catalog](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/catalog.json) automatically. Omit `--archive` to download only the newest restartable checkpoint. An archive takes the newest checkpoint covered by the published weeks and executes the remaining archived blocks locally before fetching missing blocks from peers. The first state is October 3, 2026 at height 96,644,300. Each history file covers a continuous range of finalized blocks. The initial file starts at 96,644,301. Checkpoints include Firewood, bytecode, gas and settlement data and P-Chain validator history.
 
-The client checks file sizes and SHA-256 digests, verifies the restored state against its checkpoint and checks the history anchor before installing the database. Allow room for a checkpoint (initially about 66 GB), the signed-block cache during catch-up, the requested history and one temporary week file. A local checkpoint always takes precedence on restart. Clients can connect to `state/state.sock` during catch-up. Supply a trusted manifest explicitly for Fuji.
+Use a matching Firewood release in an empty directory. The client checks file sizes and SHA-256 digests, verifies the restored state against its checkpoint and checks the history anchor before installing the database. Allow room for a checkpoint (initially about 66 GB), the signed-block cache during catch-up, the requested history and one temporary week file. A local checkpoint always takes precedence on restart. Clients can connect to `state/state.sock` during catch-up. Supply a trusted manifest explicitly for Fuji.
 
 ## Checkpoints and restarts
 
-A fresh checkpoint contains `checkpoint.json`, `code.bin` and `firewood/firewood.db`. Verify the publisher's hashes before opening. The checkpoint at 103134336 needs 66.42 GB plus growth and follower space. The follower needs accepted blocks starting 256 heights before the checkpoint and a descendant that settles its exact root. On an interrupted catch-up the follower rechecks saved signed blocks against a fresh peer poll and downloads missing ranges. Allow temporary space for these blocks in `follower/backfill.tmp`. The file is removed after a successful round. An existing directory is reused on restart. Use `--serve-only` for local reads with networking disabled. `--net mainnet` or `--net fuji` optionally checks the checkpoint network. Mainnet networking requires `--allow-mainnet`.
+A fresh checkpoint contains `checkpoint.json`, `code.bin` and `firewood/firewood.db`. Verify the publisher's hashes before opening. The follower needs accepted blocks starting 256 heights before the checkpoint and a descendant that settles its exact root. On an interrupted catch-up the follower rechecks saved signed blocks against a fresh peer poll and downloads missing ranges. Allow temporary space for these blocks in `follower/backfill.tmp`. The file is removed after a successful round. An existing directory is reused on restart. Use `--serve-only` for local reads with networking disabled. `--net mainnet` or `--net fuji` optionally checks the checkpoint network. Mainnet networking requires `--allow-mainnet`.
 
 Use `--archive` on every run of an archive. A release with no existing weeks starts recording at the first checkpoint successor. Omit `--from` in that case. Validator history must cover the parent P height of the first archived block. The follower uses the compact P history in a restored release automatically. For a bare seed you can supply `--p-snapshot FILE` and repeat that option through the first successful bootstrap. The built-in mainnet P seed is too recent for October 3. Missing historical weights stop ingestion.
 
@@ -43,9 +43,15 @@ A separate consumer can take completed directories. Ignore dotfiles and preserve
 
 ## Socket
 
-Mount the socket directory into clients. Give access only to trusted clients. Every client may submit signed transactions. All connections receive new events, including catch-up, without a subscription or replay. Rebuild caches on disconnect. A blocked reader can be dropped. Clients decide when a tip is fresh enough to act on.
+Use `--socket /shared/state.sock` to serve multiple local clients on a common path. Mount the parent directory into each container so clients see the replacement socket after a restart. The socket is mode `0660`. Give trusted clients the server UID or group.
 
-All integers are unsigned little endian unless specified. Each frame starts with a u32 length excluding itself, u8 kind, u64 request ID and body. Use unique nonzero IDs and handle responses out of order. ID zero is reserved for broadcasts. A blob has a u32 length followed by bytes. Addresses are 20 bytes. Hashes, balances, slots and values are 32 bytes in canonical order. An account contains nonce u64, balance, code hash and a one-byte multicoin flag.
+For backtests, use an archive and send status (kind 1). Pin each read batch (kind 2) to a finalized block number between the oldest state and latest height. To replay block H, request its parent state at H minus one. Historical point reads work beyond the scan window. Block bodies, logs, traces and historical proposer data use [HTTP JSON-RPC](#http-json-rpc). The socket has no historical event replay.
+
+For live strategies, start draining broadcasts as soon as you connect. Use the backfill flag and block timestamp to suppress stale submissions during catch-up. Apply overlays to the matching finalized base. After disconnect, reconnect to the same path, discard speculative state and request status again.
+
+Every client may submit signed transactions. Each connection has an independent queue and receives every new event without subscribing. A stalled reader can be disconnected.
+
+Heights, timestamps, proposer slot numbers and nonces are u64. Counts are u32. Integer fields are unsigned little endian unless specified. Each frame starts with a u32 length excluding itself, u8 kind, u64 request ID and body. Use unique nonzero IDs and handle responses out of order. ID zero is reserved for broadcasts. A blob has a u32 length followed by bytes. Addresses are 20 bytes. Hashes, balances, slots and values are 32 bytes in canonical order. An account contains nonce u64, balance, code hash and a one-byte multicoin flag. Flags and presence markers are 0 or 1.
 
 | Kind | Request body | Result body |
 |---|---|---|
@@ -54,11 +60,11 @@ All integers are unsigned little endian unless specified. Each frame starts with
 | 3 scan | height u64, tag u8, optional owner hash prefix | zero or more row frames, then resolved height |
 | 4 send | count u32 and signed transaction blobs | tip height, last transaction hash, count u32, pairs of 20-byte proposer ID and write time u64 in Unix ns |
 
-Read and scan resolve the maximum u64 to latest once. Tag 1 plus address returns a presence byte and an account if present. Tag 2 plus address and normalized C-Chain slot returns its value. Tag 3 plus code hash returns a presence byte and a runtime code blob if present. Tag 4 plus address returns the storage root at a recent Firewood height. Code is content-addressed. A batch pins one finalized view.
+Read and scan resolve the maximum u64 to latest once. Tag 1 plus address returns a presence byte and an account if present. Tag 2 plus address and normalized C-Chain slot returns its value. Tag 3 plus code hash returns a presence byte and a runtime code blob if present. Tag 4 plus address returns the storage root at a recent Firewood height. Code is content-addressed. A batch pins one finalized view. Each key starts with its u8 tag. Results omit tags. Send a status request with ID 1 as `09 00 00 00 01 01 00 00 00 00 00 00 00`.
 
 Scans use recent views only. Tags 1 and 2 take 0 to 32 bytes of the Keccak address hash as a prefix. Each row is owner hash plus account, or owner hash plus hashed slot and value. Tag 3 takes no prefix and returns code hash plus code blob. A row frame starts with the resolved height followed by packed rows. Discard partial results on error.
 
-Responses are 0x40 result, 0x41 rows, 0x42 error with message blob, 0x43 not ready or 0x44 out of range. Requests are limited to 4 MiB, batches to 65,536 reads and read responses to 32 MiB. Send uses one ordered PushGossip to the next proposer, with no retries or fallback. A successful write guarantees neither inclusion nor execution order.
+Responses are 0x40 result, 0x41 rows, 0x42 error with message blob, 0x43 not ready or 0x44 out of range. Requests are limited to 4 MiB, batches to 65,536 reads and read responses to 32 MiB. Send takes 1 to 4,096 signed transactions and uses one ordered PushGossip to the next proposer, with no retries or fallback. A successful write guarantees neither inclusion nor execution order.
 
 Events share a prefix of height, inner block hash, inner parent hash, proposer wrapper ID, parent wrapper ID, time in Unix ms and a backfill byte. See `Frame::block`, `Frame::overlay` and `Frame::forecast` for exact encoding.
 
@@ -68,6 +74,8 @@ Events share a prefix of height, inner block hash, inner parent hash, proposer w
 | 0x83 executed | counted original addresses, account changes, wipes, normalized slots and new values, then distinct runtime code by hash |
 | 0x85 finalized | executed state root |
 | 0x86 schedule | P height, count u32 and the next 30 seconds of earliest slots with height, Unix ms, slot u64 and 20-byte proposer ID |
+
+Decode an executed overlay as a u32 account count followed by one record per changed address. Each record contains the address, a change byte (0 unchanged, 1 delete, 2 set), the account only for change 2, a storage wipe flag and a u32 count of slot and value pairs. Apply a wipe before the new values. A zero slot value clears the slot. After the accounts, read a u32 code count and that many code hash and runtime bytecode blob pairs.
 
 Only finalized heights can be queried. Apply contiguous speculative overlays locally. Preference, acceptance and later SAE settlement are separate. An overlay alone conveys no consensus decision.
 
@@ -101,36 +109,3 @@ Traces are computed on demand from parent state. Replay checks gas and receipts 
 The writer publishes the view and notifies clients before syncing history, new code and restart metadata, then commits Firewood. The fork retains 4,097 revisions and wakes its persistence worker at about 2,048 state changes. A repeated root may not advance that counter. Pruned nodes retain no on-disk diffs. Keep the complete state directory across restarts.
 
 Archive mode adds an LZ4-compressed Fjall database per Monday UTC week of block time. A finalized block, previous state values, proposer metadata, receipts and lookup indexes are atomic within one week. Historical reads find the first change strictly after the requested height. Shutdown leaves the open week resumable. The archive contains replay inputs, with no stored traces or historical tries.
-
-## Convert an older R2 base
-
-The [public manifest](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/MANIFEST.txt) lists object keys, lengths and SHA-256 digests. These older flat bases and v2 sections can seed current state. Their inner blocks lack the signed proposer wrappers required by the new archive. To create a compact checkpoint locally, take the newest completed base with a published successor section. The converter needs the frozen input and output on disk at once. Budget about 135 GB plus build space and room for growth. Use a new destination. Never convert a base being folded by a running node.
-
-Run in Bash at the repository root. Rerun the download if r2.dev drops a long transfer. The commands resume partial files.
-
-```bash
-set -eu
-U=https://pub-afa167e956d842b1906fe3338b43f643.r2.dev
-mkdir -p frozen
-curl -fsS --retry 5 "$U/MANIFEST.txt" -o frozen/manifest
-H=$(awk '
-  /^mainnet\/history\/sections\/log-[0-9]+\.wal / { split($1,a,/[.-]/); logs[a[2]+0]=1 }
-  /^mainnet\/base-[0-9]+\/DONE / { split($1,a,/[\/-]/); bases[a[3]+0]=1 }
-  END { for (h in bases) if ((h+1) in logs && h+0 > best) best=h+0; print best }
-' frozen/manifest)
-test -n "$H"
-B=$(printf 'base-%020d.bin' "$H")
-W=$(printf 'log-%020d.wal' "$((H+1))")
-for key in "mainnet/base-$H/$B" "mainnet/history/sections/$W"; do
-  file=frozen/${key##*/}
-  read -r size hash < <(awk -v k="$key" '$1==k {print $2,$3}' frozen/manifest)
-  if [[ ! -f $file || $(stat -c %s "$file") -lt $size ]]; then
-    curl -fS --retry 8 --retry-all-errors -C - -o "$file" "$U/$key"
-  fi
-  printf '%s  %s\n' "$hash" "$file" | sha256sum -c -
-done
-cargo build --release --locked --features dense-snapshots --bin convert-firewood
-target/release/convert-firewood "frozen/$B" "frozen/$W" state
-```
-
-The converter recomputes the base root. If settlement jumps over H, it applies the section's first writes up to the first exactly settled height. It checks each resulting root, closes, reopens and publishes `checkpoint.json` last. An unfinished output directory cannot be used as a seed. Build and run `defi-node` as above with default features. `dense-snapshots` is for the offline writer.

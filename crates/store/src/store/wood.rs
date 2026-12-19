@@ -2,14 +2,11 @@
 
 mod checkpoint;
 mod code;
-#[cfg(feature = "dense-snapshots")]
-mod import;
 
 use super::{Config, Store};
 mod view;
 use crate::overlay::{AcctState, OvAcct, Overlay};
 use crate::types::*;
-use crate::wal;
 use crate::{AcctChange, BlockWrites};
 use alloy_rlp::{Decodable, Header};
 pub(super) use checkpoint::Seed;
@@ -336,10 +333,12 @@ impl Store {
         let lock = Arc::new(File::open(dir)?);
         lock.try_lock()
             .map_err(|e| Error::Invalid(format!("lock Firewood directory: {e}")))?;
-        if dir.join("firewood.anchor").try_exists()? || !wal::segments(dir)?.is_empty() {
-            return Err(Error::Invalid(
-                "legacy WAL directory: restore a clean Firewood checkpoint".into(),
-            ));
+        // Mixing old sidecars with a new checkpoint can silently discard a recovery suffix.
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.ends_with("firewood.anchor") || path.extension().is_some_and(|e| e == "wal") {
+                return Err(Error::Invalid("restore a clean Firewood checkpoint".into()));
+            }
         }
         let manager = RevisionManagerConfig::builder()
             .max_revisions(REVISIONS)

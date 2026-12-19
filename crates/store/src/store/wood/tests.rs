@@ -45,13 +45,10 @@ fn contract() -> BlockWrites {
     w
 }
 
-#[cfg(feature = "dense-snapshots")]
 #[test]
-fn import_skipped_base_and_follow() -> Result<()> {
-    use crate::base::{AcctRec, Base, Writer};
+fn generated_state_survives_reopens() -> Result<()> {
     use crate::sim::{Gen, GenCfg};
-    let tmp = tempfile::tempdir()?;
-    let path = tmp.path().join("base.bin");
+    let (_dir, cfg) = fixture();
     let mut gen = Gen::new(
         214,
         GenCfg {
@@ -61,38 +58,20 @@ fn import_skipped_base_and_follow() -> Result<()> {
         },
     );
     let mut m = gen.initial(200, 6, 1, 2000);
-    let mut writer = Writer::create(&path, m.accts.len() as u64)?;
-    for (&hash, &(acct, ref slots)) in &m.accts {
-        writer.add_account(&AcctRec {
-            hash,
-            acct,
-            storage_root: Model::storage_root(slots),
-        })?;
-        for (slot, value) in slots {
-            writer.add_slot(&hash, slot, value)?;
-        }
-    }
-    for (h, c) in &m.codes {
-        writer.add_code(h, c)?;
-    }
-    writer.finish(true, 1, 64, keccak256(b"base"), m.state_root(true))?;
-    let base = Base::open(&path)?;
-    let dest = tmp.path().join("seed");
-    let w = gen.block(&m, 65);
-    m.apply(&w);
-    let bad = tmp.path().join("bad");
-    assert!(matches!(
-        Store::convert_firewood(&base, &[([0; 32], w.clone())], &bad),
-        Err(Error::RootMismatch { .. })
-    ));
-    assert!(!bad.join("checkpoint.json").exists());
-    Store::convert_firewood(&base, &[(m.state_root(true), w)], &dest)?;
-    assert!(Store::convert_firewood(&base, &[], &dest).is_err());
-    let cfg = Config::existing(&dest)?;
+    let initial = BlockWrites {
+        height: 2,
+        block_hash: keccak256(b"initial"),
+        accounts: m.accts.iter().map(|(&key, (acct, slots))| AccountWrite {
+            key,
+            change: AcctChange::Set(*acct),
+            wipe_storage: false,
+            slots: slots.iter().map(|(&k, &v)| (k, v)).collect(),
+        }).collect(),
+        codes: m.codes.clone().into_iter().collect(),
+    };
     let mut s = Store::open(cfg.clone())?;
-    assert_eq!(s.height(), 65);
-    assert_eq!(s.root(), m.state_root(true));
-    for n in 66..=105 {
+    s.publish_final(&initial, Some(m.state_root(true)), [2; 5], |_| Ok(()))?;
+    for n in 3..=42 {
         let w = gen.block(&m, n);
         m.apply(&w);
         let root = m.state_root(true);
@@ -177,7 +156,7 @@ fn publication_precedes_sync_and_pins_exact_revision() -> Result<()> {
     assert_eq!(slots.len(), 2);
     assert!(slots.contains(&(keccak256(&[1; 32]), [5; 32])));
     assert!(slots.contains(&(keccak256(&[2; 32]), [7; 32])));
-    assert!(wal::segments(&cfg.dir)?.is_empty());
+    assert!(fs::read_dir(&cfg.dir)?.all(|f| f.unwrap().path().extension().is_none_or(|e| e != "wal")));
     drop(pinned);
     drop(registry);
     s.close()?;

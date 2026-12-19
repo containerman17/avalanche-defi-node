@@ -174,9 +174,6 @@ dependencies = [
  "firewood-storage",
  "hex",
  "keccak-asm",
- "libc",
- "memmap2",
- "rayon",
  "serde_json",
  "tempfile",
 ]

@@ -11,14 +11,6 @@ description = "Avalanche C-Chain node as a library: P2P follow, block execution,
 name = "defi-node"
 path = "src/bin/defi-node.rs"
 
-[[bin]]
-name = "convert-firewood"
-path = "src/bin/convert-firewood.rs"
-required-features = ["dense-snapshots"]
-
-[features]
-dense-snapshots = ["store/dense-snapshots"]
-
 [dependencies]
 httparse = "1"
 alloy-rpc-types-trace = "2"

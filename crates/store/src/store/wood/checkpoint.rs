@@ -1,4 +1,4 @@
-use crate::{corrupt, hex32, wal, Error, Result, H256};
+use crate::{corrupt, hex32, Error, Result, H256};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -181,6 +181,6 @@ pub(super) fn replace(dir: &Path, heads: &VecDeque<Head>) -> Result<File> {
     }
     file.sync_all()?;
     fs::rename(tmp, dir.join(HEADS))?;
-    wal::sync_dir(dir)?;
+    File::open(dir)?.sync_all()?;
     Ok(file)
 }

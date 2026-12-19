@@ -6,15 +6,9 @@ pub mod rlp;
 pub mod spec;
 pub mod store;
 pub mod types;
-pub mod wal;
 pub mod writes;
 
-// Offline conversion of legacy flat checkpoints only.
-#[cfg(feature = "dense-snapshots")]
-pub mod base;
-#[cfg(feature = "dense-snapshots")]
-pub mod frontier;
-#[cfg(any(test, feature = "dense-snapshots"))]
+#[cfg(test)]
 pub mod knob;
 #[cfg(test)]
 pub mod node;
