@@ -385,10 +385,19 @@ mod pacer_tests {
         assert_eq!(result.writes[0].0, NodeId([9; 20]));
         let expected = txout::app_bytes(&[a, b, a].map(|raw| txout::gossip_entry(&raw).unwrap()));
         assert_eq!(&*net.1.lock().unwrap(), &[expected]);
+        // The same validator wins every turn. Parent and proposer alone are insufficient.
+        shared.target.lock().unwrap().as_mut().unwrap().parent_s = u64::MAX;
+        assert!(out.submit_for(&[&a], [4; 32], [9; 20], 0).is_err());
+        assert!(out.submit_for(&[&a], [3; 32], [8; 20], 0).is_err());
+        assert!(out.submit_for(&[&a], [3; 32], [9; 20], 1).is_err());
+        assert_eq!(net.1.lock().unwrap().len(), 1);
+        assert!(out.submit_for(&[&a, &b], [3; 32], [9; 20], 0).unwrap().is_some());
+        assert_eq!(net.1.lock().unwrap()[1], txout::app_bytes(&[a, b].map(|raw| txout::gossip_entry(&raw).unwrap())));
         net.2.store(true, Ordering::Relaxed);
+        assert_eq!(out.submit_for(&[&a], [3; 32], [9; 20], 0).unwrap(), None);
         assert!(out.send_tx(&a).is_err());
-        assert_eq!(net.1.lock().unwrap().len(), 2);
-        assert_eq!(net.0.lock().unwrap().len(), 2);
+        assert_eq!(net.1.lock().unwrap().len(), 4);
+        assert_eq!(net.0.lock().unwrap().len(), 4);
     }
 
     /// The library scheduler on the pacer thread: the first burst query to

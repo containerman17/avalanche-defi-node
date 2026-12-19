@@ -533,6 +533,18 @@ impl Net {
         })
     }
 
+    /// Check the turn after waiting for the peer writer. None means no attempt.
+    /// Zero means an attempted write could have reached the peer only in part.
+    pub fn gossip_if(&self, peer: NodeId, chain: ChainId, bytes: &[u8], ready: &dyn Fn() -> bool) -> Option<u64> {
+        let c = self.conn(&peer)?;
+        FRAME.with(|f| {
+            let mut f = f.borrow_mut();
+            f.clear();
+            Out::AppGossip { chain: &chain, bytes }.encode_frame(&mut f);
+            self.write_if(&c, &f, &|| c.up.load(Relaxed) && ready()).map(|(at, flushed)| if flushed { at } else { 0 })
+        })
+    }
+
     /// Answer a peer's [`Event::Get`] with the container. Returns the write
     /// time (ns), 0 if the peer is not up.
     pub fn put(&self, peer: NodeId, chain: ChainId, req_id: u32, container: &[u8]) -> u64 {
@@ -551,16 +563,20 @@ impl Net {
 
     /// Encrypt one frame and write it to the socket now.
     fn write(&self, c: &Conn, frame: &[u8]) -> u64 {
+        self.write_if(c, frame, &|| true).map_or(0, |(at, _)| at)
+    }
+
+    fn write_if(&self, c: &Conn, frame: &[u8], ready: &dyn Fn() -> bool) -> Option<(u64, bool)> {
         let mut io = c.io.lock().unwrap();
-        if io.dead.is_some() {
-            return 0;
+        if io.dead.is_some() || !ready() {
+            return None;
         }
         note_tx(&mut io, frame.len());
         if io.tls.writer().write_all(frame).is_err() {
             io.dead = Some("send buffer full".into());
             drop(io);
             self.mark_dead(c.node);
-            return 0;
+            return Some((0, false));
         }
         match flush(&mut io) {
             Ok(done) => {
@@ -569,13 +585,13 @@ impl Net {
                     self.inner.st.send_blocked.fetch_add(1, Relaxed);
                     arm_writable(&self.inner.registry, &mut io, c.token);
                 }
-                t
+                Some((t, done))
             }
             Err(e) => {
                 io.dead = Some(format!("write: {e}"));
                 drop(io);
                 self.mark_dead(c.node);
-                0
+                Some((0, false))
             }
         }
     }

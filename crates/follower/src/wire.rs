@@ -16,6 +16,10 @@ pub trait Wire: Send + Sync {
     fn get_accepted_frontier(&self, peer: NodeId, chain: ChainId, req: u32, deadline: Duration) -> u64;
     fn get_accepted(&self, peer: NodeId, chain: ChainId, req: u32, deadline: Duration, ids: &[Id]) -> u64;
     fn app_gossip(&self, peers: &[NodeId], chain: ChainId, bytes: &[u8]) -> Vec<(NodeId, u64)>;
+    fn gossip_if(&self, peer: NodeId, chain: ChainId, bytes: &[u8], ready: &dyn Fn() -> bool) -> Option<u64> {
+        if !self.is_up(&peer) || !ready() { return None; }
+        Some(self.app_gossip(&[peer], chain, bytes).first().map_or(0, |(_, at)| *at))
+    }
     fn want_peers(&self, ids: &[NodeId]);
     fn is_up(&self, peer: &NodeId) -> bool;
     fn stats(&self) -> Stats;
@@ -50,6 +54,9 @@ impl Wire for Net {
     }
     fn app_gossip(&self, peers: &[NodeId], chain: ChainId, bytes: &[u8]) -> Vec<(NodeId, u64)> {
         Net::app_gossip(self, peers, chain, bytes)
+    }
+    fn gossip_if(&self, peer: NodeId, chain: ChainId, bytes: &[u8], ready: &dyn Fn() -> bool) -> Option<u64> {
+        Net::gossip_if(self, peer, chain, bytes, ready)
     }
     fn want_peers(&self, ids: &[NodeId]) {
         Net::want_peers(self, ids)

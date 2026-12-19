@@ -146,6 +146,22 @@ impl TxOut {
         Ok(Sent { hash: txout::tx_hash(raws.last().unwrap()), tip: target.head.height, writes })
     }
 
+    /// One guarded batch. Err is a refusal before writing. Ok(None) is ambiguous.
+    pub fn submit_for(&self, raws: &[&[u8]], parent: [u8; 32], proposer: [u8; 20], slot: u64) -> Result<Option<u64>> {
+        let app = txout::checked_batch(self.chain, raws)?;
+        let net = self.shared.net.lock().unwrap().clone().ok_or_else(|| anyhow!("network not started"))?;
+        let ready = || {
+            let target = self.shared.target.lock().unwrap();
+            let Some(t) = target.as_ref() else { return false };
+            !self.shared.stopping() && t.head.hash == parent &&
+                t.next(self.chain, avanet::now_ns() / 1_000_000)
+                    .is_some_and(|s| s.proposer == proposer && s.slot == slot)
+        };
+        let at = net.gossip_if(NodeId(proposer), self.chain, &app, &ready)
+            .ok_or_else(|| anyhow!("turn changed or proposer unavailable"))?;
+        Ok((at != 0).then_some(at))
+    }
+
     /// The smoothed round trip to a peer (ns), from the connection.
     pub fn rtt(&self, peer: &NodeId) -> Option<u64> {
         self.shared.net.lock().unwrap().clone()?.rtt(peer)
