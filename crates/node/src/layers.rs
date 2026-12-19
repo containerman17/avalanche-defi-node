@@ -25,8 +25,8 @@ pub trait Events {
     fn seed(&self, _height: u64, _headers: &BTreeMap<u64, CHeader>, _clock: GasTime) -> Result<()> {
         Ok(())
     }
-    fn backfill_verified(&self, _b: &Blk, _valid: bool) {}
-    fn overlay(&self, block: &Blk, delta: &Delta);
+    fn executed(&self, item: &Executed);
+    fn reset(&self) {}
     fn accepted(&self, item: &Executed, parent: &View, current: &View) -> Result<()>;
 }
 
@@ -252,7 +252,6 @@ impl Chain<'_> {
             out.result.txs.len() == b.block.txs.len(),
             "receipt count at {n}"
         );
-        self.events.overlay(&b, &delta);
         let spec = if b.backfill {
             None
         } else {
@@ -387,14 +386,13 @@ pub fn replay(
     blocks: impl Iterator<Item = Result<Arc<Blk>>>,
 ) -> Result<()> {
     let start = store.height();
-    let known = headers.iter().map(|(h, v)| (*h, v.hash())).collect();
-    let header = headers
-        .remove(&start)
-        .context("missing replay predecessor")?;
+    let known: BTreeMap<_, _> = headers.iter().map(|(h, v)| (*h, v.hash())).collect();
     ensure!(
-        header.hash().0 == store.block_hash(),
+        known.get(&start).context("missing replay predecessor")?.0 == store.block_hash(),
         "archive replay parent hash"
     );
+    events.seed(start, &headers, clock)?;
+    let header = headers.remove(&start).unwrap();
     let hashes = Hashes {
         known: std::cell::RefCell::new(known),
         fallback: Box::new(|h| bail!("missing BLOCKHASH {h}")),
@@ -404,10 +402,8 @@ pub fn replay(
         if STOP.load(Ordering::Relaxed) {
             break;
         }
-        let b = b?;
-        let result = chain.execute(b.clone());
-        events.backfill_verified(&b, result.is_ok());
-        chain.persist(result?)?;
+        let item = chain.execute(b?)?;
+        chain.persist(item)?;
     }
     Ok(())
 }
@@ -450,9 +446,11 @@ pub fn follow_until(
                     continue;
                 }
                 if b.backfill {
-                    chain.layers.clear();
-                    let exec = chain.execute(b.clone());
-                    events.backfill_verified(&b, exec.is_ok());
+                    if !chain.layers.is_empty() {
+                        chain.layers.clear();
+                        events.reset();
+                    }
+                    let exec = chain.execute(b);
                     let parent = chain.header.time;
                     let result = exec.and_then(|item| chain.persist(item));
                     feed.verified(
@@ -467,7 +465,8 @@ pub fn follow_until(
                     ensure!(chain.layers.len() < 256, "too many unfinalized candidates");
                     match chain.execute(b) {
                         Ok(l) => {
-                            chain.layers.insert(hash, l);
+                            // Speculative readers see only a proposal we could retain.
+                            events.executed(chain.layers.entry(hash).or_insert(l));
                             feed.verified(hash, Ok(()));
                         }
                         Err(e) => {
@@ -481,7 +480,10 @@ pub fn follow_until(
                     return Ok(true);
                 }
             }
-            Event::Connected { .. } => chain.layers.clear(),
+            Event::Connected { .. } => {
+                chain.layers.clear();
+                events.reset();
+            }
             Event::Fatal(e) => bail!("follower: {e}"),
             _ => {}
         }

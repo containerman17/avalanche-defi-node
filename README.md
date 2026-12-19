@@ -11,7 +11,7 @@ cargo build --release --locked --bin defi-node
 target/release/defi-node --db state --allow-mainnet --archive
 ```
 
-An empty mainnet directory downloads the [public R2 release](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/december/manifest.json) automatically. Omit `--archive` for a checkpoint without history. The first v2 release starts with state after December 11, 2026 at height 102,803,521. The first replayable block is 102,803,522. The manifest gives the final height of this stopped copy. Restart extends the last week as new blocks arrive.
+An empty mainnet directory downloads the [public R2 catalog](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/catalog.json) automatically. The archive starts after the October 3, 2026 checkpoint at height 96,644,300. An archive restore picks the newest checkpoint covered by continuous sealed history and replays the suffix. Omit `--archive` for the newest checkpoint alone. Both modes follow peers from there.
 
 Use `--firewood-dir /fast/trie` to keep just `firewood.db` on another disk. Supply the same flag on every start and on `snapshot`. Use separate empty directories for the initial restore. To relocate a stopped v2 node, move the entire `state/firewood` directory to that path. The node leaves code, recovery data, history and the follower cache under `--db`. Exports always use the portable path `firewood/firewood.db`.
 
@@ -45,41 +45,43 @@ A separate consumer can take completed directories. Ignore dotfiles and preserve
 
 ## Socket
 
-Use `--socket /shared/state.sock` to serve multiple local clients on a common path. Mount the parent directory into each container so clients see the replacement socket after a restart. The socket is mode `0660`. Give trusted clients the server UID or group.
+Use `--socket /shared/state.sock` for trusted local clients. Mount the parent directory into each container. The socket is mode `0660`. Each connection gets its own bounded queue, the same events and concurrent replies. Upgrade readers together with the server. Old request codes are rejected.
 
-For backtests, use an archive and send status (kind 1). Pin each read batch (kind 2) to a finalized block number between the oldest state and latest height. To replay block H, request its parent state at H minus one. Historical point reads work beyond the scan window. Block bodies, logs, traces and historical proposer data use [HTTP JSON-RPC](#http-json-rpc). The socket has no historical event replay.
+All integers are little endian except 32-byte EVM values, which are big endian. A frame is a u32 length excluding itself, a u8 kind, a u64 request ID and a payload. Events use ID zero. Give each outstanding request a distinct nonzero ID. Match replies by ID even when events or other replies arrive first. A blob is a u32 length and that many bytes. Counts are u32, flags are u8 and hashes are 32 bytes.
 
-For live strategies, start draining broadcasts as soon as you connect. Use the backfill flag and block timestamp to suppress stale submissions during catch-up. Apply overlays to the matching finalized base. After disconnect, reconnect to the same path, discard speculative state and request status again.
+### Stream
 
-Every client may submit signed transactions. Each connection has an independent queue and receives every new event without subscribing. A stalled reader can be disconnected.
-
-Heights, timestamps, proposer slot numbers and nonces are u64. Counts are u32. Integer fields are unsigned little endian unless specified. Each frame starts with a u32 length excluding itself, u8 kind, u64 request ID and body. Use unique nonzero IDs and handle responses out of order. ID zero is reserved for broadcasts. A blob has a u32 length followed by bytes. Addresses are 20 bytes. Hashes, balances, slots and values are 32 bytes in canonical order. An account contains nonce u64, balance, code hash and a one-byte multicoin flag. Flags and presence markers are 0 or 1.
-
-| Kind | Request body | Result body |
-|---|---|---|
-| 1 status | empty | latest, oldest state, oldest scan height (each u64), block hash, executed root, archive flag u8 |
-| 2 read | height u64, count u32, tagged keys | resolved height, count and results in request order |
-| 3 scan | height u64, tag u8, optional owner hash prefix | zero or more row frames, then resolved height |
-| 4 send | count u32 and signed transaction blobs | tip height, last transaction hash, count u32, pairs of 20-byte proposer ID and write time u64 in Unix ns |
-
-Read and scan resolve the maximum u64 to latest once. Tag 1 plus address returns a presence byte and an account if present. Tag 2 plus address and normalized C-Chain slot returns its value. Tag 3 plus code hash returns a presence byte and a runtime code blob if present. Tag 4 plus address returns the storage root at a recent Firewood height. Code is content-addressed. A batch pins one finalized view. Each key starts with its u8 tag. Results omit tags. Send a status request with ID 1 as `09 00 00 00 01 01 00 00 00 00 00 00 00`.
-
-Scans use recent views only. Tags 1 and 2 take 0 to 32 bytes of the Keccak address hash as a prefix. Each row is owner hash plus account, or owner hash plus hashed slot and value. Tag 3 takes no prefix and returns code hash plus code blob. A row frame starts with the resolved height followed by packed rows. Discard partial results on error.
-
-Responses are 0x40 result, 0x41 rows, 0x42 error with message blob, 0x43 not ready or 0x44 out of range. Requests are limited to 4 MiB, batches to 65,536 reads and read responses to 32 MiB. Send takes 1 to 4,096 signed transactions and uses one ordered PushGossip to the next proposer, with no retries or fallback. A successful write guarantees neither inclusion nor execution order.
-
-Events share a prefix of height, inner block hash, inner parent hash, proposer wrapper ID, parent wrapper ID, time in Unix ms and a backfill byte. See `Frame::block`, `Frame::overlay` and `Frame::forecast` for exact encoding.
-
-| Kind | Payload after prefix |
+| Kind | Payload in wire order |
 |---|---|
-| 0x80 seen, 0x81 verified, 0x82 invalid, 0x84 preferred | empty |
-| 0x83 executed | counted original addresses, account changes, wipes, normalized slots and new values, then distinct runtime code by hash |
-| 0x85 finalized | executed state root |
-| 0x86 schedule | P height, count u32 and the next 30 seconds of earliest slots with height, Unix ms, slot u64 and 20-byte proposer ID |
+| `0x90 HEAD` | Post-block clock, finalized header RLP blob, remaining prior hashes in descending height order |
+| `0x91 EXECUTED` | Backfill flag, post-block clock, exact inner block RLP blob, state changes |
+| `0x92 FINALIZED` | Inner block hash |
+| `0x93 TURN` | Preferred inner hash, next proposer ID (20 bytes), slot u64. Only the hash if unroutable. Empty if preference was lost. |
 
-Decode an executed overlay as a u32 account count followed by one record per changed address. Each record contains the address, a change byte (0 unchanged, 1 delete, 2 set), the account only for change 2, a storage wipe flag and a u32 count of slot and value pairs. Apply a wipe before the new values. A zero slot value clears the slot. After the accounts, read a u32 code count and that many code hash and runtime bytecode blob pairs.
+Read HEAD once the node has validated the checkpoint context. The header gives height H and H−1's hash. The remaining hashes run from H−2 down through max(0, H−256). The clock is three u64 values in order, seconds, fraction and excess. Recover its configuration from the matching header's target and minimum price exponents. For the actual execution base fee, use `sae::clock::step(&parent_clock, &header, 0)?.base_fee`. The signed header carries a bound.
 
-Only finalized heights can be queried. Apply contiguous speculative overlays locally. Preference, acceptance and later SAE settlement are separate. An overlay alone conveys no consensus decision.
+Outstanding verified executions follow HEAD in parent-first order, then the current turn if known. Decode the inner block with `sae::header::decode_block` for height, hash, parent and ordered transactions. EXECUTED describes a successful retained candidate or a backfill block. Every FINALIZED has a matching EXECUTED on the connection. Discard incompatible branches after finalization. Follow TURN for preference even if the height stays the same. A turn can disappear or change without a block.
+
+State changes start with an account count. For each account read address (20 bytes), change (u8, 0 unchanged, 1 deleted, 2 set), account only for 2, storage wipe flag, slot count and pairs of normalized slot and value (32 bytes each). Apply wipes before assignments. Zero clears a slot. Finish with a code count and pairs of code hash and deployed runtime code blob. An account is nonce u64, balance (32 bytes), code hash and multicoin flag.
+
+Only finalized state can be read. Apply branch writes locally. A client must check freshness and wait for its own prerequisites before acting. On disconnect, discard speculation and the previous turn, reconnect and rebuild from the new HEAD. The server disconnects slow readers and resets connections when it loses the active proposal graph. Finalized events from before HEAD are available only through retained HTTP data. A pruned `--serve-only` checkpoint has no header feed. Use HTTP `eth_blockNumber` to select its fixed height.
+
+### Requests
+
+| Kind | Request payload | Success payload |
+|---|---|---|
+| `0x10 READ` | Exact finalized height u64, count, tagged keys | Values in request order |
+| `0x11 SEND` | Complete 60-byte TURN payload, count, signed transaction blobs | Local write time in Unix ns, u64 |
+
+| READ tag | Key | Value |
+|---|---|---|
+| 1 | Address (20 bytes) | Presence flag, then account if present |
+| 2 | Address (20 bytes), normalized slot (32 bytes) | Value (32 bytes), zero for absent storage |
+| 3 | Runtime code hash | Presence flag, then code blob if present |
+
+Replies are `0x40` success, `0x41` error with a UTF-8 blob, `0x42` future height, `0x43` expired height or `0x44` uncertain write. Only success and error carry payloads. Requests are limited to 4 MiB. READ takes 1 to 65,536 keys in one pinned view and returns up to 32 MiB. Use HTTP for historical reads beyond the live window.
+
+SEND takes 1 to 4,096 signed transactions within the network message limit. The writer checks the preferred parent, proposer and slot after acquiring the peer connection. It makes one ordered PushGossip attempt without retry or fallback. An error reply means refusal before writing. An uncertain write or lost reply may already have reached the peer. Local write success guarantees neither inclusion nor execution order.
 
 ## HTTP JSON-RPC
 
@@ -90,8 +92,13 @@ HTTP is off by default. Add `--rpc 127.0.0.1:9650` for a trusted local endpoint.
 | Node and state | `web3_clientVersion`, `net_version`, `eth_chainId`, `eth_blockNumber`, `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` |
 | Connected sender | `eth_sendRawTransaction` makes one attempt to the next proposer |
 | Archived blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash` |
-| Archived transactions | `eth_getTransactionByHash`, `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionByBlockHashAndIndex`, `eth_getTransactionReceipt`, `eth_getBlockReceipts`, `eth_getLogs` |
+| Archived transactions | `eth_getTransactionByHash`, `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionByBlockHashAndIndex`, `eth_getTransactionReceipt` |
+| Recent or archived results | `eth_getBlockReceipts`, `eth_getLogs` |
 | Archived execution | `eth_call`, `eth_estimateGas`, `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash` |
+
+With HTTP enabled, the node keeps the latest 256 execution results in memory. Request `eth_getBlockReceipts` by inner hash as soon as FINALIZED arrives. Logs and receipts from live execution are ready before that notice. A pruned restart begins with an empty receipt window. A missing receipt set returns null and a log range with a gap returns an error. Use an archive for backtests.
+
+For a cold inventory, GET `/inventory/H` on the same HTTP port using a decimal finalized height. A missing live view returns HTTP 404. Decode the chunked octet stream as the 32-byte block hash followed by tagged records. Tag 3 precedes a known runtime code hash. Tag 2 precedes three 32-byte words, the address hash, slot hash and nonzero value. Fetch code with READ at H. Pin dependent requests to H and discard the whole build on a mismatched hash, an expired view or an incomplete HTTP body. Use a separate `--serve-only` copy for long builds.
 
 Latest, safe and finalized refer to the local finalized height. An archive RPC tip advances once that block is readable in the archive. During catch-up it can be behind the network. Pending state is unavailable. With `--archive`, `adn_getArchiveRange` returns `firstState`, `firstBlock` and `latest` in hex. The predecessor state is available for replay. A missing block or transaction returns null, and an unavailable state or incomplete log range returns an error.
 
@@ -108,6 +115,6 @@ Traces are computed on demand from parent state. Replay checks gas and receipts 
 
 ## Storage
 
-The writer publishes the view and notifies clients before syncing history, new code and restart metadata, then commits Firewood. The fork retains 4,097 revisions and wakes its persistence worker at about 2,048 state changes. A repeated root may not advance that counter. Pruned nodes retain no on-disk diffs. Keep the complete state directory across restarts.
+The writer publishes the view and notifies clients before syncing history, new code and restart metadata, then commits Firewood. A pruned node retains up to 513 recent finalized views and normally wakes the Firewood writer after 256 state changes. An archive retains up to 4,097 views and wakes the writer after about 2,048 changes. Both reopen at a single persisted state and refill the live window as blocks arrive. A repeated root may not advance that counter. Pruned nodes retain no on-disk diffs. Keep the complete state directory across restarts.
 
 Archive mode adds an LZ4-compressed Fjall database per Monday UTC week of block time. A finalized block, previous state values, proposer metadata, receipts and lookup indexes are atomic within one week. Historical reads find the first change strictly after the requested height. Shutdown leaves the open week resumable. The archive contains replay inputs, with no stored traces or historical tries.

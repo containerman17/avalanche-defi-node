@@ -582,9 +582,13 @@ impl CEnv {
         if !changed && self.forecast_at.is_some_and(|(t, prev)| prev == ph && t.elapsed() < Duration::from_millis(250)) {
             return;
         }
-        let Some(head) = self.blocks.get(&self.pref) else { return };
+        let Some(head) = self.blocks.get(&self.pref) else {
+            self.shared.clear_target();
+            return;
+        };
         self.forecast_at = Some((Instant::now(), ph));
-        let target = self.pc.validators(head.ph).map(|validators| Target {
+        let current = self.pc.validators(ph);
+        let target = current.as_ref().and_then(|_| self.pc.validators(head.ph)).map(|validators| Target {
             head: head.info(false),
             parent_s: head.ts,
             delay_ms: head.mde.map_or(1000, min_delay_ms),
@@ -593,7 +597,7 @@ impl CEnv {
         *self.shared.target.lock().unwrap() = target.clone();
         let Some(o) = &self.shared.observer else { return };
         if changed { o.preference(head.info(false)); }
-        let slots = match (target, self.pc.validators(ph)) {
+        let slots = match (target, current) {
             (Some(target), Some(current)) => target.forecast(self.chain, avanet::now_ns() / 1_000_000, &current),
             _ => Vec::new(),
         };
@@ -1841,7 +1845,7 @@ impl Follower {
     fn bootstrap(&mut self, from: u64) -> Result<()> {
         self.pacer.with(|s| s.paused = true);
         self.env.forecast_at = None;
-        *self.shared.target.lock().unwrap() = None;
+        self.shared.clear_target();
         if self.shared.archive().is_some() && self.weights.is_none() {
             self.weights = Some(BootstrapWeights::new(&self.env.pc).ok_or_else(|| anyhow!("incomplete P seed"))?);
         }

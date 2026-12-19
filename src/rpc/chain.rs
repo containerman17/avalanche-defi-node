@@ -185,7 +185,7 @@ fn select(rpc: &Rpc, selector: &Value, hash: bool) -> Result<Option<Block>> {
     history.block(height)
 }
 
-fn receipts_block(rpc: &Rpc, selector: &Value) -> Result<Option<Block>> {
+fn block_receipts(rpc: &Rpc, selector: &Value) -> Result<Value> {
     if let Some(hash) = selector.get("blockHash") {
         if selector
             .as_object()
@@ -198,13 +198,42 @@ fn receipts_block(rpc: &Rpc, selector: &Value) -> Result<Option<Block>> {
         {
             return Err(invalid("invalid block selector"));
         }
-        return select(rpc, hash, true);
+        bytes::<32>(hash)?;
+        return block_receipts(rpc, hash);
     }
-    select(
-        rpc,
-        selector,
-        selector.as_str().is_some_and(|s| s.len() == 66),
-    )
+    let hash = selector.as_str().is_some_and(|s| s.len() == 66);
+    let cached = if hash {
+        let hash = bytes::<32>(selector)?;
+        rpc.state.recent.find(|b| b.hash == hash)
+    } else {
+        let height = match selector.as_str() {
+            Some("latest" | "safe" | "finalized") => rpc.state.views.latest().height(),
+            _ => rpc.height(selector)?,
+        };
+        rpc.state.recent.find(|b| b.height == height)
+    };
+    let (b, rows) = if let Some(results) = cached {
+        (results.block.clone(), results.rows()?)
+    } else {
+        if rpc.state.archive.is_none() {
+            return Ok(Value::Null);
+        }
+        let Some(b) = select(rpc, selector, hash)? else {
+            return Ok(Value::Null);
+        };
+        let rows = rpc
+            .history()?
+            .receipts(b.height)?
+            .context("missing receipts")?;
+        (b, rows)
+    };
+    let c = decoded(&b)?;
+    ensure!(rows.len() == c.txs.len(), "receipt count mismatch");
+    let mut out = Vec::with_capacity(rows.len());
+    for (tx, row) in c.txs.iter().zip(&rows) {
+        out.push(receipt(&b, tx, row)?);
+    }
+    Ok(Value::Array(out))
 }
 
 pub(super) fn dispatch(rpc: &Rpc, method: &str, p: &[Value]) -> Result<Value> {
@@ -264,22 +293,7 @@ pub(super) fn dispatch(rpc: &Rpc, method: &str, p: &[Value]) -> Result<Value> {
                 transaction(&b, tx, row.index.into())
             }
         }
-        ("eth_getBlockReceipts", [selector]) => {
-            let Some(b) = receipts_block(rpc, selector)? else {
-                return Ok(Value::Null);
-            };
-            let c = decoded(&b)?;
-            let rows = rpc
-                .history()?
-                .receipts(b.height)?
-                .context("missing receipts")?;
-            ensure!(rows.len() == c.txs.len(), "receipt count mismatch");
-            let mut out = Vec::with_capacity(rows.len());
-            for (tx, row) in c.txs.iter().zip(&rows) {
-                out.push(receipt(&b, tx, row)?);
-            }
-            Ok(Value::Array(out))
-        }
+        ("eth_getBlockReceipts", [selector]) => block_receipts(rpc, selector),
         _ => Err(invalid("invalid chain method parameters")),
     }
 }

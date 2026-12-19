@@ -50,6 +50,7 @@ pub trait Observer: Send + Sync {
     }
     fn archive(&self, _b: BlockInfo, _meta: ArchiveMeta) {}
     fn schedule(&self, _s: Forecast) {}
+    fn unavailable(&self) {}
 }
 
 #[derive(Clone)]

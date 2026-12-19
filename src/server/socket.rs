@@ -30,7 +30,7 @@ pub(super) struct Client {
     dead: AtomicBool,
 }
 impl Client {
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         if !self.dead.swap(true, AcqRel) {
             let _ = self.socket.shutdown(Shutdown::Both);
         }
@@ -46,15 +46,6 @@ impl Client {
             return false;
         }
         true
-    }
-    fn send_rows(&self, f: Frame) -> store::Result<()> {
-        while self.bytes.load(Relaxed) > QUEUE / 4 && !self.dead.load(Acquire) {
-            thread::sleep(Duration::from_millis(1));
-        }
-        if !self.offer(f.finish().into()) {
-            return Err(store::Error::Invalid("scan disconnected".into()));
-        }
-        Ok(())
     }
 }
 
@@ -111,7 +102,7 @@ impl Listener {
                             bytes: AtomicUsize::new(0),
                             dead: AtomicBool::new(false),
                         });
-                        hub.clients.lock().unwrap().push(Arc::downgrade(&client));
+                        hub.feed.lock().unwrap().connect(&client);
                         let c = client.clone();
                         let state = hub.state.clone();
                         let tx = tx.clone();
@@ -151,7 +142,6 @@ impl Listener {
                                             let id =
                                                 u64::from_le_bytes(data[1..9].try_into().unwrap());
                                             let answer = match request(
-                                                c,
                                                 state,
                                                 tx.as_ref(),
                                                 id,
@@ -222,29 +212,13 @@ impl Drop for Listener {
     }
 }
 
-fn request(
-    client: &Client,
-    state: &State,
-    tx: Option<&TxOut>,
-    id: u64,
-    kind: u8,
-    mut body: &[u8],
-) -> Result<Frame> {
+fn request(state: &State, tx: Option<&TxOut>, id: u64, kind: u8, mut body: &[u8]) -> Result<Frame> {
     ensure!(id != 0, "reserved id");
     let mut f = Frame::new(RESULT, id);
     match kind {
-        STATUS => {
-            let v = state.views.latest();
-            f.num(v.height());
-            f.num(state.first());
-            f.num(state.views.oldest());
-            f.bytes(&v.block_hash());
-            f.bytes(&v.root());
-            f.byte(state.archive.is_some() as u8);
-        }
-        READ | SCAN => {
+        READ => {
             let n = u64::from_le_bytes(take(&mut body)?);
-            let Some(p) = state.pin(n) else {
+            let Some(view) = state.views.get(n) else {
                 return Ok(Frame::new(
                     if n > state.views.latest().height() {
                         NOT_READY
@@ -254,82 +228,25 @@ fn request(
                     id,
                 ));
             };
-            f.num(p.height);
-            if kind == SCAN {
-                if p.history.is_some() {
-                    return Ok(Frame::new(OUT_OF_RANGE, id));
-                }
-                let tag = take::<1>(&mut body)?[0];
-                ensure!(body.len() <= 32, "prefix too long");
-                let mut part = Frame::new(ROWS, id);
-                part.num(p.height);
-                let mut emit = |write: &dyn Fn(&mut Frame)| -> store::Result<()> {
-                    write(&mut part);
-                    if part.0.len() >= CHUNK {
-                        let mut next = Frame::new(ROWS, id);
-                        next.num(p.height);
-                        client.send_rows(std::mem::replace(&mut part, next))?;
-                    }
-                    Ok(())
-                };
-                match tag {
-                    ACCOUNT => p.view.for_each_account(body, |k, a| {
-                        emit(&|r| {
-                            r.bytes(k);
-                            r.account(a)
-                        })
-                    })?,
-                    SLOT => p.view.for_each_slot(body, |a, k, v| {
-                        emit(&|r| {
-                            r.bytes(a);
-                            r.bytes(k);
-                            r.bytes(v)
-                        })
-                    })?,
-                    CODE if body.is_empty() => p.view.for_each_code_hash(|hash| {
-                        let code = p
-                            .view
-                            .code(hash)?
-                            .ok_or_else(|| store::Error::Corrupt("missing runtime code".into()))?;
-                        emit(&|r| {
-                            r.bytes(hash);
-                            r.blob(&code)
-                        })
-                    })?,
-                    _ => bail!("invalid scan"),
-                }
-                if part.0.len() > 21 {
-                    client.send_rows(part)?;
-                }
-                return Ok(f);
-            }
             let count = u32::from_le_bytes(take(&mut body)?) as usize;
-            ensure!(count <= 65536, "too many reads");
-            f.count(count);
+            ensure!((1..=65536).contains(&count), "invalid read count");
             for _ in 0..count {
                 match take::<1>(&mut body)?[0] {
-                    ACCOUNT => match p.account(&take(&mut body)?)? {
+                    ACCOUNT => match view.account(&take(&mut body)?)? {
                         Some(a) => {
                             f.byte(1);
                             f.account(&a);
                         }
                         None => f.byte(0),
                     },
-                    SLOT => f.bytes(&p.slot(&take(&mut body)?, &take(&mut body)?)?),
-                    CODE => match p.view.code(&take(&mut body)?)? {
+                    SLOT => f.bytes(&view.storage(&take(&mut body)?, &take(&mut body)?)?),
+                    CODE => match view.code(&take(&mut body)?)? {
                         Some(code) => {
                             f.byte(1);
                             f.blob(&code);
                         }
                         None => f.byte(0),
                     },
-                    STORAGE_ROOT if p.history.is_none() => {
-                        let addr = take::<20>(&mut body)?;
-                        f.bytes(
-                            &p.view
-                                .storage_root_hashed(&store::keccak::keccak256(&addr))?,
-                        );
-                    }
                     _ => bail!("unsupported read at this height"),
                 }
                 ensure!(f.0.len() <= MAX_RESPONSE, "batch response too large");
@@ -337,6 +254,9 @@ fn request(
         }
         SEND => {
             let tx = tx.context("network is offline")?;
+            let parent = take(&mut body)?;
+            let proposer = take(&mut body)?;
+            let slot = u64::from_le_bytes(take(&mut body)?);
             let count = u32::from_le_bytes(take(&mut body)?);
             ensure!((1..=4096).contains(&count), "invalid transaction count");
             let mut items = Vec::new();
@@ -347,13 +267,9 @@ fn request(
                 body = &body[n..];
             }
             ensure!(body.is_empty(), "trailing bytes");
-            let sent = tx.submit(&items)?;
-            f.num(sent.tip);
-            f.bytes(&sent.hash);
-            f.count(sent.writes.len());
-            for (node, at) in sent.writes {
-                f.bytes(&node.0);
-                f.num(at);
+            match tx.submit_for(&items, parent, proposer, slot)? {
+                Some(at) => f.num(at),
+                None => return Ok(Frame::new(UNCERTAIN, id)),
             }
         }
         _ => bail!("unknown request"),
@@ -373,6 +289,188 @@ mod tests {
         let mut frame = vec![0; u32::from_le_bytes(len) as usize];
         s.read_exact(&mut frame)?;
         Ok(frame)
+    }
+
+    #[test]
+    fn join_during_execution_and_after_finalization() -> Result<()> {
+        use alloy_primitives::B256;
+        use buddy::{Acc, Blk, Event};
+        use follower::{BlockInfo, Forecast, ForecastSlot, Observer};
+        use node::layers::{follow_until, Events, Feed};
+        use sae::net::Net;
+        use std::collections::VecDeque;
+
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("state");
+        crate::snapshot::tests::fixture(&dir)?;
+        fs::File::options()
+            .write(true)
+            .open(dir.join("firewood.heads"))?
+            .set_len(128)?;
+        let mut db = Store::open(Config::existing(&dir)?)?;
+        let hub = Hub::new(State::new(db.finalized(), None)?, dir.clone());
+        let rpc = crate::rpc::Rpc::new(hub.state.clone(), Net::Mainnet, dir.clone(), None);
+        let path = dir.join("state.sock");
+        let server = Listener::bind(&path, hub.clone(), None)?;
+        fn connect(path: &Path) -> UnixStream {
+            let s = UnixStream::connect(path).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s
+        }
+        let mut early = connect(&path);
+        // Synchronize with accept before feeding the anchor.
+        early.write_all(&Frame::new(1, 1).finish())?;
+        assert_eq!(receive(&mut early)?[0], ERROR);
+        struct Source<'a> {
+            hub: &'a Hub,
+            path: &'a Path,
+            events: VecDeque<Event>,
+            later: Option<(UnixStream, Vec<u8>, Vec<u8>)>,
+            tip: BlockInfo,
+        }
+        impl Feed for Source<'_> {
+            fn resume(&mut self, first: u64, _: bool) {
+                assert_eq!(first, 0);
+            }
+            fn next(&mut self, _: Duration) -> Option<Event> {
+                Some(self.events.pop_front().expect("missing event"))
+            }
+            fn verified(&mut self, hash: B256, result: Result<(), String>) {
+                result.unwrap();
+                if hash.0 == self.tip.hash {
+                    self.hub.verified(self.tip, true);
+                    self.hub.schedule(Forecast {
+                        head: self.tip,
+                        p_height: 3,
+                        slots: vec![ForecastSlot {
+                            height: 4,
+                            time_ms: 345601000,
+                            slot: 0,
+                            proposer: [7; 20],
+                        }],
+                    });
+                    let mut s = connect(self.path);
+                    let head = receive(&mut s).unwrap();
+                    assert_eq!(head[0], HEAD);
+                    assert_eq!(
+                        head.len(),
+                        9 + 24
+                            + 4
+                            + u32::from_le_bytes(head[33..37].try_into().unwrap()) as usize
+                            + 32
+                    );
+                    let block = receive(&mut s).unwrap();
+                    let schedule = receive(&mut s).unwrap();
+                    assert_eq!(block[0], EXECUTED);
+                    assert_eq!(schedule[0], TURN);
+                    assert_eq!(schedule.len(), 9 + 32 + 20 + 8);
+                    assert_eq!(&schedule[41..61], &[7; 20]);
+                    assert_eq!(&schedule[9..41], &hash.0);
+                    self.later = Some((s, block, schedule));
+                }
+            }
+        }
+        let (_, seed, _) = crate::snapshot::context(&dir)?;
+        let history = history::History::open(dir.join("archive"))?;
+        let mut events = VecDeque::new();
+        let mut tip = None;
+        for n in 0..=3 {
+            let raw = if n <= 1 {
+                sae::header::encode_block(&seed[&n], &[], 0, &[])
+            } else {
+                history.block(n)?.unwrap().inner
+            };
+            let block = sae::header::decode_block(&raw)?;
+            let backfill = n < 3;
+            let info = BlockInfo {
+                height: n,
+                hash: block.hash.0,
+                parent: block.header.parent_hash.0,
+                id: [n as u8; 32],
+                parent_id: [0; 32],
+                time_ms: block.header.time * 1000,
+                backfill,
+            };
+            hub.accepting(info);
+            tip = Some(info);
+            events.push_back(Event::Block(Arc::new(Blk {
+                height: n,
+                hash: block.hash,
+                parent: block.header.parent_hash,
+                raw,
+                block,
+                backfill,
+                status: if backfill {
+                    buddy::Status::Accepted
+                } else {
+                    buddy::Status::Seen
+                },
+                recv_ns: 0,
+                send_ns: 0,
+                rx_wall: 0,
+                rx_mono: 0,
+                parse_ns: 0,
+                decode_ns: 0,
+            })));
+        }
+        let tip = tip.unwrap();
+        events.push_back(Event::Accepted(Acc {
+            height: 3,
+            hash: tip.hash.into(),
+            recv_ns: 0,
+            send_ns: 0,
+            rx_wall: 0,
+        }));
+        let mut source = Source {
+            hub: &hub,
+            path: &path,
+            events,
+            later: None,
+            tip,
+        };
+        assert!(follow_until(
+            &mut db,
+            Net::Mainnet,
+            &mut source,
+            &*hub,
+            |_, t| Ok(t == 345600)
+        )?);
+        let (mut mid, live, schedule) = source.later.take().unwrap();
+        assert_eq!(receive(&mut early)?[0], HEAD);
+        let backfill = receive(&mut early)?;
+        assert_eq!((backfill[0], backfill[9]), (EXECUTED, 1));
+        assert_eq!(receive(&mut early)?[0], FINALIZED);
+        assert_eq!(receive(&mut early)?, live);
+        assert_eq!(live[9], 0);
+        let raw = history.block(3)?.unwrap().inner;
+        assert_eq!(&live[38..38 + raw.len()], &raw);
+        assert_eq!(receive(&mut early)?, schedule);
+        let finality = receive(&mut early)?;
+        assert_eq!(receive(&mut mid)?, finality);
+        assert_eq!(finality.len(), 9 + 32);
+        assert_eq!(&finality[9..], &tip.hash);
+        let reply = rpc
+            .handle(serde_json::json!({
+                "jsonrpc":"2.0", "id":1, "method":"eth_getBlockReceipts",
+                "params":[alloy_primitives::hex::encode_prefixed(tip.hash)]
+            }))
+            .unwrap();
+        assert_eq!(reply["result"], serde_json::json!([]), "{reply}");
+        let mut late = connect(&path);
+        let anchor = receive(&mut late)?;
+        assert_eq!(anchor[0], HEAD);
+        let n = u32::from_le_bytes(anchor[33..37].try_into().unwrap()) as usize;
+        assert_eq!(
+            sae::header::CHeader::decode(&anchor[37..37 + n])?.hash().0,
+            tip.hash
+        );
+        assert_eq!(receive(&mut late)?, schedule);
+        hub.reset();
+        assert!(receive(&mut late).is_err());
+        drop(server);
+        drop(rpc);
+        drop(hub);
+        db.close().map_err(Into::into)
     }
 
     #[test]
@@ -426,8 +524,6 @@ mod tests {
             assert_eq!(receive(stream)?[0], NOT_READY);
         }
         let mut want = Frame::new(RESULT, 1);
-        want.num(2);
-        want.count(3);
         want.byte(1);
         want.account(&account);
         want.bytes(&[9; 32]);
@@ -435,7 +531,7 @@ mod tests {
         want.blob(&code);
         let want = want.finish();
         db.publish_final(&writes, None, [0; 5], |_| {
-            hub.push(Frame::new(FINALIZED, 0));
+            hub.feed.lock().unwrap().push(Frame::new(FINALIZED, 0));
             for stream in &mut readers {
                 assert_eq!(receive(stream).unwrap()[0], FINALIZED);
                 stream.write_all(&req)?;
@@ -443,6 +539,23 @@ mod tests {
             }
             Ok(())
         })?;
+        let rpc = crate::rpc::Rpc::new(hub.state.clone(), sae::net::Net::Mainnet, dir.into(), None);
+        let http = crate::rpc::Listener::bind("127.0.0.1:0".parse()?, rpc)?;
+        let url = format!("http://{}/inventory/2", http.local_addr());
+        let mut got = Vec::new();
+        ureq::get(&url)
+            .call()?
+            .into_reader()
+            .read_to_end(&mut got)?;
+        let mut expect = vec![2; 32];
+        expect.push(CODE);
+        expect.extend_from_slice(&hash);
+        expect.push(SLOT);
+        expect.extend_from_slice(&store::keccak::keccak256(&[7; 20]));
+        expect.extend_from_slice(&store::keccak::keccak256(&[8; 32]));
+        expect.extend_from_slice(&[9; 32]);
+        assert_eq!(got, expect);
+        drop(http);
         drop(server);
         assert!(!path.exists());
         drop(hub);

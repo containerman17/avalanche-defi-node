@@ -10,7 +10,7 @@ pub struct LogFilter {
 }
 
 impl LogFilter {
-    fn matches(&self, log: &Log) -> bool {
+    pub fn matches(&self, log: &Log) -> bool {
         (self.addresses.is_empty() || self.addresses.contains(&log.address))
             && log.topics.len() >= self.topics.len()
             && self.topics.iter().zip(&log.topics).all(|(options, topic)| options.is_empty() || options.contains(topic))

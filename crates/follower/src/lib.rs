@@ -75,6 +75,12 @@ impl Shared {
     fn archive(&self) -> Option<&dyn Observer> {
         self.observer.as_deref().filter(|o| o.wants_archive())
     }
+    fn clear_target(&self) {
+        let old = self.target.lock().unwrap().take();
+        if old.is_some() {
+            if let Some(o) = &self.observer { o.unavailable(); }
+        }
+    }
     fn stop(&self) {
         if self.stopped.swap(true, Ordering::Relaxed) { return }
         if let Some(pacer) = self.pacer.lock().unwrap().as_ref() { pacer.stop(); }

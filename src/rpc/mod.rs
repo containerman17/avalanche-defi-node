@@ -82,6 +82,7 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
 
 impl Rpc {
     pub fn new(state: State, net: Net, dir: PathBuf, tx: Option<follower::TxOut>) -> Arc<Self> {
+        state.recent.enable();
         Arc::new(Self {
             state,
             net,
@@ -309,16 +310,20 @@ impl Rpc {
         }) {
             return Err(invalid("unknown log filter field"));
         }
-        let h = self.history()?;
-        let tip = self.tip();
+        let tip = self.state.views.latest().height();
         let (first, last) = if let Some(hash) = o.get("blockHash") {
             if o.contains_key("fromBlock") || o.contains_key("toBlock") {
                 return Err(invalid("blockHash conflicts with range"));
             }
-            let height = h
-                .block_by_hash(bytes(hash)?)?
-                .context("unknown block hash")?
-                .height;
+            let hash = bytes(hash)?;
+            let height = if let Some(r) = self.state.recent.find(|b| b.hash == hash) {
+                r.block.height
+            } else {
+                self.history()?
+                    .block_by_hash(hash)?
+                    .context("unknown block hash")?
+                    .height
+            };
             (height, height)
         } else {
             let resolve = |k: &str| match o.get(k) {
@@ -352,21 +357,46 @@ impl Rpc {
                 });
             }
         }
-        let mut current: Option<Block> = None;
         let mut output = vec![];
         let mut size = 0;
-        h.visit_logs(first, last, &filter, |r, index, l| {
-            if current.as_ref().is_none_or(|b| b.height != r.height) {
-                current = Some(self.block(r.height)?);
-            }
+        let mut emit = |b: &Block, r: &StoredReceipt, index: u32, l: &Log| -> Result<()> {
             size += 700 + 2 * l.data.len() + 70 * l.topics.len();
             ensure!(
                 size < 64 * 1024 * 1024,
                 "log result too large, request smaller ranges"
             );
-            output.push(log_json(current.as_ref().unwrap(), r, index, l));
+            output.push(log_json(b, r, index, l));
             Ok(())
-        })?;
+        };
+        let mut start = first;
+        if let Some(h) = &self.state.archive {
+            if let Some((end, _)) = h.head().filter(|(end, _)| *end >= first) {
+                let mut current: Option<Block> = None;
+                let through = last.min(end);
+                h.visit_logs(first, through, &filter, |r, index, l| {
+                    if current.as_ref().is_none_or(|b| b.height != r.height) {
+                        current = Some(self.block(r.height)?);
+                    }
+                    emit(current.as_ref().unwrap(), r, index, l)
+                })?;
+                start = through.saturating_add(1);
+            }
+        }
+        // Never turn a missing block into an apparently empty log range.
+        for n in start..=last {
+            let results = self
+                .state
+                .recent
+                .find(|b| b.height == n)
+                .context("logs outside recent window")?;
+            for row in results.rows()? {
+                for (i, log) in row.receipt.logs.iter().enumerate() {
+                    if filter.matches(log) {
+                        emit(&results.block, &row, row.first_log + u32::try_from(i)?, log)?;
+                    }
+                }
+            }
+        }
         Ok(Value::Array(output))
     }
 

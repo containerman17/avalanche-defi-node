@@ -24,7 +24,7 @@ pub struct Listener {
 
 impl Listener {
     pub fn bind(addr: SocketAddr, service: Arc<Rpc>) -> anyhow::Result<Self> {
-        Ok(Self::listen(addr, move |input| service.handle(input))?)
+        Ok(Self::listen(addr, service)?)
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -32,16 +32,12 @@ impl Listener {
     }
 
     // Own the sockets so a stalled request cannot keep the state open during shutdown.
-    fn listen(
-        addr: SocketAddr,
-        handle: impl Fn(Value) -> Option<Value> + Send + Sync + 'static,
-    ) -> io::Result<Self> {
+    fn listen(addr: SocketAddr, service: Arc<Rpc>) -> io::Result<Self> {
         let socket = TcpListener::bind(addr)?;
         let addr = socket.local_addr()?;
         socket.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
-        let handle = Arc::new(handle);
         let task = thread::Builder::new()
             .name("rpc-listener".into())
             .spawn(move || {
@@ -66,9 +62,9 @@ impl Listener {
                     let Ok(ctrl) = stream.try_clone() else {
                         continue;
                     };
-                    let handle = handle.clone();
+                    let service = service.clone();
                     let worker = thread::Builder::new().name("rpc".into()).spawn(move || {
-                        let _ = serve(&mut stream, &*handle);
+                        let _ = serve(&mut stream, &service);
                     });
                     if let Ok(t) = worker {
                         active.push((ctrl, t));
@@ -115,14 +111,20 @@ fn reply(s: &mut TcpStream, status: &str, body: &[u8]) -> io::Result<()> {
     s.write_all(body)
 }
 
-fn serve(s: &mut TcpStream, handle: &impl Fn(Value) -> Option<Value>) -> io::Result<()> {
+enum Request {
+    Rpc(Vec<u8>),
+    Inventory(u64),
+}
+
+fn serve(s: &mut TcpStream, service: &Rpc) -> io::Result<()> {
     s.set_write_timeout(Some(TIMEOUT))?;
     let body = match read_request(s) {
-        Ok(bytes) => bytes,
+        Ok(Request::Rpc(bytes)) => bytes,
+        Ok(Request::Inventory(height)) => return inventory(s, &service.state.views, height),
         Err(status) => return reply(s, status, &[]),
     };
     let response = match serde_json::from_slice(&body) {
-        Ok(input) => handle(input),
+        Ok(input) => service.handle(input),
         Err(_) => Some(super::error(&Value::Null, -32700, "Parse error")),
     };
     match response {
@@ -131,7 +133,7 @@ fn serve(s: &mut TcpStream, handle: &impl Fn(Value) -> Option<Value>) -> io::Res
     }
 }
 
-fn read_request(s: &mut TcpStream) -> Result<Vec<u8>, &'static str> {
+fn read_request(s: &mut TcpStream) -> Result<Request, &'static str> {
     const BAD: &str = "400 Bad Request";
     const TIMEOUT_STATUS: &str = "408 Request Timeout";
     let start = Instant::now();
@@ -162,6 +164,17 @@ fn read_request(s: &mut TcpStream) -> Result<Vec<u8>, &'static str> {
     let httparse::Status::Complete(offset) = req.parse(&buf[..n]).map_err(|_| BAD)? else {
         return Err(BAD);
     };
+    if let Some(height) = req.path.and_then(|p| p.strip_prefix("/inventory/")) {
+        if req.method != Some("GET")
+            || req.headers.iter().any(|h| {
+                h.name.eq_ignore_ascii_case("Transfer-Encoding")
+                    || (h.name.eq_ignore_ascii_case("Content-Length") && h.value != b"0")
+            })
+        {
+            return Err(BAD);
+        }
+        return Ok(Request::Inventory(height.parse().map_err(|_| BAD)?));
+    }
     if !matches!(req.path, Some("/" | "/ext/bc/C/rpc")) {
         return Err("404 Not Found");
     }
@@ -204,7 +217,54 @@ fn read_request(s: &mut TcpStream) -> Result<Vec<u8>, &'static str> {
     while used < len {
         used += read(s, &mut body[used..])?;
     }
-    Ok(body)
+    Ok(Request::Rpc(body))
+}
+
+// A cold build can exceed the size of the database. An interrupted HTTP body
+// has no terminating chunk and must be discarded as a whole.
+fn inventory(s: &mut TcpStream, views: &store::Finalized, height: u64) -> io::Result<()> {
+    let Some(view) = views.get(height) else {
+        return reply(s, "404 Not Found", &[]);
+    };
+    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
+    const CHUNK: usize = 256 << 10;
+    let mut buf = Vec::with_capacity(CHUNK + 97);
+    buf.extend_from_slice(&view.block_hash());
+    let mut flush = |buf: &mut Vec<u8>| -> io::Result<()> {
+        // A slow client must not prevent Firewood from reclaiming old revisions.
+        if height < views.oldest() {
+            return Err(io::Error::other("inventory expired"));
+        }
+        if !buf.is_empty() {
+            write!(s, "{:x}\r\n", buf.len())?;
+            s.write_all(buf)?;
+            s.write_all(b"\r\n")?;
+            buf.clear();
+        }
+        Ok(())
+    };
+    view.for_each_code_hash(|hash| {
+        buf.push(crate::wire::CODE);
+        buf.extend_from_slice(hash);
+        if buf.len() >= CHUNK {
+            flush(&mut buf)?;
+        }
+        Ok(())
+    })
+    .map_err(io::Error::other)?;
+    view.for_each_slot(&[], |owner, slot, value| {
+        buf.push(crate::wire::SLOT);
+        buf.extend_from_slice(owner);
+        buf.extend_from_slice(slot);
+        buf.extend_from_slice(value);
+        if buf.len() >= CHUNK {
+            flush(&mut buf)?;
+        }
+        Ok(())
+    })
+    .map_err(io::Error::other)?;
+    flush(&mut buf)?;
+    s.write_all(b"0\r\n\r\n")
 }
 
 #[cfg(test)]
@@ -213,10 +273,13 @@ mod tests {
 
     #[test]
     fn http_routes_errors_notifications_and_stalled_shutdown() {
-        let server = Listener::listen("127.0.0.1:0".parse().unwrap(), |v| {
-            (!v.is_null()).then_some(v)
-        })
-        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("state");
+        crate::snapshot::tests::fixture(&dir).unwrap();
+        let db = store::Store::open(store::Config::existing(&dir).unwrap()).unwrap();
+        let state = crate::server::State::new(db.finalized(), None).unwrap();
+        let service = Rpc::new(state, sae::net::Net::Mainnet, dir, None);
+        let server = Listener::bind("127.0.0.1:0".parse().unwrap(), service).unwrap();
         let addr = server.local_addr();
         let request = |raw: &str| {
             let mut stream = TcpStream::connect(addr).unwrap();
@@ -241,14 +304,25 @@ mod tests {
         let error: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(error["error"]["code"], -32700);
         assert_eq!(error.get("id"), Some(&Value::Null));
-        assert_eq!(
-            request("POST /ext/bc/C/rpc HTTP/1.1\r\ncontent-length: 3\r\n\r\n[1]").1,
-            "[1]"
+        let call = |path: &str, body: &str| {
+            request(&format!(
+                "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ))
+        };
+        let result = call(
+            "/ext/bc/C/rpc",
+            r#"[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"}]"#,
         );
         assert_eq!(
-            request("POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nnull"),
+            serde_json::from_str::<Value>(&result.1).unwrap()[0]["result"],
+            "0x3"
+        );
+        assert_eq!(
+            call("/", r#"{"jsonrpc":"2.0","method":"eth_blockNumber"}"#),
             ("204".into(), String::new())
         );
+        assert_eq!(request("GET /inventory/4 HTTP/1.1\r\n\r\n").0, "404");
         assert_eq!(
             request("POST / HTTP/1.1\r\nContent-Length: 999999999\r\n\r\n").0,
             "413"
@@ -259,5 +333,6 @@ mod tests {
         drop(server);
         assert!(start.elapsed() < TIMEOUT / 2);
         assert!(TcpListener::bind(addr).is_ok());
+        db.close().unwrap();
     }
 }

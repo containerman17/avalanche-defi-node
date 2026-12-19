@@ -1,7 +1,8 @@
 //! One state reader for binary queries and historical execution. It never
 //! holds the commit lock. The follower and the executor share only event data.
+mod feed;
+mod recent;
 mod socket;
-use crate::wire::{self, Frame};
 use anyhow::{ensure, Context, Result};
 use follower::{ArchiveMeta, BlockInfo, Forecast, Observer};
 use history::{Change, History};
@@ -21,6 +22,7 @@ use store::{AcctChange, Finalized, View, H256};
 pub struct State {
     pub views: Finalized,
     pub archive: Option<History>,
+    pub(crate) recent: Arc<recent::Recent>,
 }
 
 pub struct Pinned {
@@ -51,7 +53,11 @@ impl State {
                 );
             }
         }
-        Ok(Self { views, archive })
+        Ok(Self {
+            views,
+            archive,
+            recent: Arc::default(),
+        })
     }
     pub fn first(&self) -> u64 {
         self.archive
@@ -62,14 +68,6 @@ impl State {
             .min(self.views.oldest())
     }
     pub fn pin(&self, n: u64) -> Option<Pinned> {
-        if n == wire::LATEST {
-            let view = self.views.latest();
-            return Some(Pinned {
-                height: view.height(),
-                view,
-                history: None,
-            });
-        }
         if let Some(view) = self.views.get(n) {
             return Some(Pinned {
                 height: n,
@@ -119,14 +117,13 @@ impl Pinned {
 
 #[derive(Default)]
 struct Binding {
-    candidate: Option<BlockInfo>,
     accepted: Option<BlockInfo>,
     metadata: Option<ArchiveMeta>,
 }
 
 pub struct Hub {
     pub state: State,
-    clients: Mutex<Vec<std::sync::Weak<socket::Client>>>,
+    feed: Mutex<feed::Feed>,
     ids: Mutex<HashMap<H256, Binding>>,
     pub dir: PathBuf,
 }
@@ -136,7 +133,7 @@ impl Hub {
         Arc::new(Self {
             state,
             dir,
-            clients: Mutex::new(Vec::new()),
+            feed: Mutex::default(),
             ids: Mutex::new(HashMap::new()),
         })
     }
@@ -148,9 +145,6 @@ impl Hub {
             return Ok(());
         };
         let start = store.height();
-        if end == start {
-            return Ok(());
-        }
         let (base, mut headers, mut clock) = crate::snapshot::context(&self.dir)?;
         ensure!(
             Some(base + 1) == history.first() && base <= start,
@@ -192,8 +186,6 @@ impl Hub {
                     + block.header.block_time().1 / 1_000_000,
                 backfill: true,
             };
-            self.seen(info);
-            self.executing(info);
             self.accepting(info);
             Ok(Arc::new(buddy::Blk {
                 height,
@@ -213,53 +205,9 @@ impl Hub {
         });
         node::layers::replay(store, net, self, headers, clock, suffix)
     }
-    fn push(&self, f: Frame) {
-        let bytes: Arc<[u8]> = f.finish().into();
-        self.clients.lock().unwrap().retain(|w| {
-            w.upgrade()
-                .is_some_and(|client| client.offer(bytes.clone()))
-        });
-    }
-    fn active(&self) -> bool {
-        !self.clients.lock().unwrap().is_empty()
-    }
 }
 
 impl Observer for Hub {
-    fn seen(&self, b: BlockInfo) {
-        // The follower also requests predecessor headers for BLOCKHASH.
-        if b.height > self.state.views.latest().height() {
-            self.push(Frame::block(wire::SEEN, &b));
-        }
-    }
-    fn executing(&self, b: BlockInfo) {
-        if b.height > self.state.views.latest().height() {
-            self.ids
-                .lock()
-                .unwrap()
-                .entry(b.hash)
-                .or_default()
-                .candidate = Some(b);
-        }
-    }
-    fn verified(&self, b: BlockInfo, valid: bool) {
-        self.push(Frame::block(
-            if valid { wire::VERIFIED } else { wire::INVALID },
-            &b,
-        ));
-        if !valid {
-            let mut map = self.ids.lock().unwrap();
-            if map
-                .get(&b.hash)
-                .is_some_and(|e| e.accepted.is_none() && e.candidate.is_some_and(|v| v.id == b.id))
-            {
-                map.remove(&b.hash);
-            }
-        }
-    }
-    fn preference(&self, b: BlockInfo) {
-        self.push(Frame::block(wire::PREFERENCE, &b));
-    }
     fn wants_archive(&self) -> bool {
         self.state.archive.is_some()
     }
@@ -273,10 +221,16 @@ impl Observer for Hub {
             self.ids.lock().unwrap().entry(b.hash).or_default().metadata = Some(meta);
         }
     }
-    fn schedule(&self, s: Forecast) {
-        if self.active() {
-            self.push(Frame::forecast(&s));
+    fn verified(&self, block: BlockInfo, valid: bool) {
+        if valid {
+            self.feed.lock().unwrap().verified(block.hash);
         }
+    }
+    fn unavailable(&self) {
+        self.feed.lock().unwrap().unavailable();
+    }
+    fn schedule(&self, s: Forecast) {
+        self.feed.lock().unwrap().schedule(&s);
     }
 }
 
@@ -295,47 +249,24 @@ impl Events for Hub {
         {
             crate::snapshot::save_context(&self.dir, height, headers, clock)?;
         }
-        Ok(())
+        let view = self.state.views.latest();
+        ensure!(height == view.height(), "wrong bootstrap height");
+        self.feed.lock().unwrap().seed(&view, headers, clock)
     }
-    fn backfill_verified(&self, b: &buddy::Blk, valid: bool) {
-        let info = self
-            .ids
-            .lock()
-            .unwrap()
-            .get(&b.hash.0)
-            .and_then(|entry| entry.candidate);
-        if let Some(info) = info {
-            self.verified(info, valid);
-        }
+    fn reset(&self) {
+        self.feed.lock().unwrap().reset();
     }
-    fn overlay(&self, b: &buddy::Blk, delta: &Delta) {
-        if !self.active() {
-            return;
-        }
-        let info = self
-            .ids
-            .lock()
-            .unwrap()
-            .get(&b.hash.0)
-            .and_then(|entry| entry.candidate);
-        if let Some(info) = info {
-            self.push(Frame::overlay(&info, delta));
-        }
+    fn executed(&self, item: &Executed) {
+        self.feed.lock().unwrap().executed(item);
     }
     fn accepted(&self, item: &Executed, parent: &View, current: &View) -> Result<()> {
         let b = &item.block;
-        let binding = {
-            let mut map = self.ids.lock().unwrap();
-            let binding = map.remove(&b.hash.0).context("unidentified final block")?;
-            if map.len() > 2048 || !b.backfill {
-                map.retain(|_, v| {
-                    v.accepted
-                        .or(v.candidate)
-                        .is_some_and(|id| id.height > b.height)
-                });
-            }
-            binding
-        };
+        let binding = self
+            .ids
+            .lock()
+            .unwrap()
+            .remove(&b.hash.0)
+            .context("unidentified final block")?;
         let info = binding.accepted.context("missing accepted wrapper id")?;
         ensure!(
             info.height == b.height && info.hash == b.hash.0 && info.parent == parent.block_hash(),
@@ -361,59 +292,63 @@ impl Events for Hub {
         } else {
             false
         };
-        let mut f = Frame::block(wire::FINALIZED, &info);
-        f.bytes(&current.root());
-        self.push(f);
-        if already_archived {
-            return Ok(());
+        // A client can request the receipts by hash on receipt of FINALIZED.
+        let archive = self.state.archive.as_ref().filter(|_| !already_archived);
+        if archive.is_none() && !self.state.recent.enabled() {
+            return self.feed.lock().unwrap().finalized(item);
         }
-        if let Some(history) = &self.state.archive {
-            let meta = binding.metadata.context("missing proposer wrapper")?;
-            let block = history::Block {
-                height: b.height,
-                hash: b.hash.0,
-                parent_hash: b.parent.0,
-                root: current.root(),
-                id: info.id,
-                parent_id: info.parent_id,
-                timestamp: b.block.header.time,
-                parent_time: item.parent_time,
-                parent_proposer_time: meta.parent_time_s,
-                base_fee: item.base_fee,
-                gas_consumed: item.gas,
-                clock: node::layers::clock_fields(&b.block.header, item.clock),
-                p_height: meta.parent_p_height,
-                validators: meta
-                    .validators
-                    .context("missing historical validator weights")?
-                    .validators
+        let block = history::Block {
+            height: b.height,
+            hash: b.hash.0,
+            parent_hash: b.parent.0,
+            root: current.root(),
+            id: info.id,
+            parent_id: info.parent_id,
+            timestamp: b.block.header.time,
+            parent_time: item.parent_time,
+            base_fee: item.base_fee,
+            gas_consumed: item.gas,
+            clock: node::layers::clock_fields(&b.block.header, item.clock),
+            inner: b.raw.clone(),
+            ..Default::default()
+        };
+        let receipts: Vec<_> = item
+            .receipts
+            .iter()
+            .map(|t| history::Receipt {
+                hash: t.hash.0,
+                status: t.status,
+                gas_used: t.gas_used,
+                cumulative_gas_used: t.cumulative_gas_used,
+                logs: t
+                    .receipt
+                    .logs()
                     .iter()
-                    .map(|(id, w)| (id.0, *w))
+                    .map(|l| history::Log {
+                        address: l.address.0 .0,
+                        topics: l.data.topics().iter().map(|t| t.0).collect(),
+                        data: l.data.data.to_vec(),
+                    })
                     .collect(),
-                wrapped: Arc::unwrap_or_clone(meta.raw),
-                inner: b.raw.clone(),
-            };
-            let receipts: Vec<_> = item
-                .receipts
+            })
+            .collect();
+        let results = Arc::new(recent::Results { block, receipts });
+        self.state.recent.publish(&results);
+        self.feed.lock().unwrap().finalized(item)?;
+        if let Some(history) = archive {
+            let meta = binding.metadata.context("missing proposer wrapper")?;
+            let mut block = results.block.clone();
+            block.p_height = meta.parent_p_height;
+            block.parent_proposer_time = meta.parent_time_s;
+            block.validators = meta
+                .validators
+                .context("missing historical validator weights")?
+                .validators
                 .iter()
-                .map(|t| history::Receipt {
-                    hash: t.hash.0,
-                    status: t.status,
-                    gas_used: t.gas_used,
-                    cumulative_gas_used: t.cumulative_gas_used,
-                    logs: t
-                        .receipt
-                        .logs()
-                        .iter()
-                        .map(|l| history::Log {
-                            address: l.address.0 .0,
-                            topics: l.data.topics().iter().map(|t| t.0).collect(),
-                            data: l.data.data.to_vec(),
-                        })
-                        .collect(),
-                })
+                .map(|(id, w)| (id.0, *w))
                 .collect();
-            history.append(&block, &receipts, &old_values(parent, &item.delta)?)?;
+            block.wrapped = Arc::unwrap_or_clone(meta.raw);
+            history.append(&block, &results.receipts, &old_values(parent, &item.delta)?)?;
         }
         Ok(())
     }

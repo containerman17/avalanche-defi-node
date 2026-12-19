@@ -1,38 +1,31 @@
 //! Little endian. Frame length excludes its own u32. Every frame then contains
 //! kind:u8 and id:u64. Events have id 0. Requests use distinct nonzero IDs.
 use anyhow::{ensure, Result};
-use follower::{BlockInfo, Forecast};
-use node::writes::Delta;
+use follower::Forecast;
+use node::layers::Executed;
 use store::{Account, AcctChange};
 
-pub const STATUS: u8 = 1;
-pub const READ: u8 = 2;
-pub const SCAN: u8 = 3;
-pub const SEND: u8 = 4;
+// Old clients must never accidentally submit an unguarded batch.
+pub const READ: u8 = 0x10;
+pub const SEND: u8 = 0x11;
 
 pub const ACCOUNT: u8 = 1;
 pub const SLOT: u8 = 2;
 pub const CODE: u8 = 3;
-pub const STORAGE_ROOT: u8 = 4;
 
 pub const RESULT: u8 = 0x40;
-pub const ROWS: u8 = 0x41;
-pub const ERROR: u8 = 0x42;
-pub const NOT_READY: u8 = 0x43;
-pub const OUT_OF_RANGE: u8 = 0x44;
+pub const ERROR: u8 = 0x41;
+pub const NOT_READY: u8 = 0x42;
+pub const OUT_OF_RANGE: u8 = 0x43;
+pub const UNCERTAIN: u8 = 0x44;
 
-pub const SEEN: u8 = 0x80;
-pub const VERIFIED: u8 = 0x81;
-pub const INVALID: u8 = 0x82;
-pub const OVERLAY: u8 = 0x83;
-pub const PREFERENCE: u8 = 0x84;
-pub const FINALIZED: u8 = 0x85;
-pub const SCHEDULE: u8 = 0x86;
+pub const HEAD: u8 = 0x90;
+pub const EXECUTED: u8 = 0x91;
+pub const FINALIZED: u8 = 0x92;
+pub const TURN: u8 = 0x93;
 
-pub const LATEST: u64 = u64::MAX;
 pub const MAX_REQUEST: usize = 4 << 20;
 pub const MAX_RESPONSE: usize = 32 << 20;
-pub const CHUNK: usize = 256 << 10;
 
 pub(crate) fn take<const N: usize>(buf: &mut &[u8]) -> Result<[u8; N]> {
     ensure!(buf.len() >= N, "truncated request");
@@ -77,31 +70,28 @@ impl Frame {
         self.bytes(&a.code_hash);
         self.byte(u8::from(a.multicoin));
     }
-    pub fn block(kind: u8, b: &BlockInfo) -> Self {
-        let mut f = Self::new(kind, 0);
-        f.num(b.height);
-        f.bytes(&b.hash);
-        f.bytes(&b.parent);
-        f.bytes(&b.id);
-        f.bytes(&b.parent_id);
-        f.num(b.time_ms);
-        f.byte(u8::from(b.backfill));
-        f
-    }
     pub fn forecast(s: &Forecast) -> Self {
-        let mut f = Self::block(SCHEDULE, &s.head);
-        f.num(s.p_height);
-        f.count(s.slots.len());
-        for slot in &s.slots {
-            f.num(slot.height);
-            f.num(slot.time_ms);
-            f.num(slot.slot);
+        let mut f = Self::new(TURN, 0);
+        f.bytes(&s.head.hash);
+        // This suffix is the exact guard a client copies to SEND.
+        if let Some(slot) = s.slots.first() {
             f.bytes(&slot.proposer);
+            f.num(slot.slot);
         }
         f
     }
-    pub fn overlay(b: &BlockInfo, d: &Delta) -> Self {
-        let mut f = Self::block(OVERLAY, b);
+    pub fn clock(&mut self, clock: sae::gastime::GasTime) {
+        self.num(clock.t.seconds);
+        self.num(clock.t.fraction);
+        self.num(clock.excess);
+    }
+
+    pub fn executed(item: &Executed) -> Self {
+        let d = &item.delta;
+        let mut f = Self::new(EXECUTED, 0);
+        f.byte(u8::from(item.block.backfill));
+        f.clock(item.clock);
+        f.blob(&item.block.raw);
         f.count(d.keys.len());
         for (pre, aw) in d.keys.iter().zip(&d.writes.accounts) {
             f.bytes(&pre.address);
