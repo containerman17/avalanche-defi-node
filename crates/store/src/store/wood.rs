@@ -86,10 +86,11 @@ fn root(hash: Option<firewood::TrieHash>) -> Result<H256> {
         .ok_or_else(|| Error::Corrupt("missing Ethereum trie root".into()))
 }
 
-// AvalancheGo v1.15.5 uses the C-Chain commit interval as the maximum disk lag.
-// Firewood wakes its writer halfway through the gap.
-const DISK_GAP: NonZeroU64 = NonZeroU64::new(4096).unwrap();
-const REVISIONS: usize = DISK_GAP.get() as usize + 1;
+// The writer wakes halfway through the gap. Archive catch-up favors larger batches.
+const ARCHIVE_GAP: u64 = 4096;
+const PRUNED_GAP: u64 = 512;
+// Lightweight settlement hashes do not pin any trie revisions.
+const ROOTS: usize = ARCHIVE_GAP as usize + 1;
 
 pub(crate) struct Wood {
     view: ArcDynDbView,
@@ -340,9 +341,11 @@ impl Store {
                 return Err(Error::Invalid("restore a clean Firewood checkpoint".into()));
             }
         }
+        let gap = if cfg.archive { ARCHIVE_GAP } else { PRUNED_GAP };
+        let revisions = gap as usize + 1;
         let manager = RevisionManagerConfig::builder()
-            .max_revisions(REVISIONS)
-            .max_persistence_gap(DISK_GAP)
+            .max_revisions(revisions)
+            .max_persistence_gap(NonZeroU64::new(gap).unwrap())
             .node_cache_memory_limit(NonZeroUsize::new(512 << 20).unwrap())
             .cache_read_strategy(CacheReadStrategy::All)
             .build();
@@ -357,7 +360,7 @@ impl Store {
         let block = head.block;
         let codes = Arc::new(Codes::open(dir, seed.code_bytes, block.delta_len)?);
         let view = db.revision(disk.into())?;
-        let finalized = Finalized::new(View {
+        let finalized = Finalized::new(revisions, View {
             block,
             trie: view.clone(),
             codes: codes.clone(),
@@ -414,7 +417,7 @@ impl Store {
         self.height = w.height;
         self.block_hash = w.block_hash;
         self.roots.push_back((w.height, root));
-        if self.roots.len() > REVISIONS {
+        if self.roots.len() > ROOTS {
             self.roots.pop_front();
         }
         Ok(root)

@@ -15,6 +15,7 @@ use wood::{Seed, Wood};
 pub struct Config {
     pub dir: PathBuf,
     pub network_id: u64,
+    pub archive: bool,
     pub firewood_dir: PathBuf,
 }
 
@@ -25,6 +26,7 @@ impl Config {
             firewood_dir: dir.join("firewood"),
             dir,
             network_id: 1,
+            archive: false,
         }
     }
 

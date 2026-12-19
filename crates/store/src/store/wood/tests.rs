@@ -234,9 +234,12 @@ fn interrupted_after_revision_eviction() -> Result<()> {
     use std::process::Command;
     const CHILD: &str = "ADN_STORE_CRASH_FIXTURE";
     if let Some(path) = std::env::var_os(CHILD) {
-        let mut s = Store::open(Config::existing(path)?)?;
+        let mut cfg = Config::existing(path)?;
+        cfg.archive = std::env::var_os("ADN_TEST_ARCHIVE").is_some();
+        let gap = if cfg.archive { ARCHIVE_GAP } else { PRUNED_GAP };
+        let mut s = Store::open(cfg)?;
         let views = s.finalized();
-        let end = REVISIONS as u64 + 13;
+        let end = gap + 14;
         for n in 2..=end {
             let account = Account {
                 nonce: n,
@@ -254,18 +257,26 @@ fn interrupted_after_revision_eviction() -> Result<()> {
         std::process::exit(37);
     }
 
-    let (_tmp, cfg) = fixture();
-    let status = Command::new(std::env::current_exe()?)
-        .env(CHILD, &cfg.dir)
-        .args(["--exact", "store::wood::tests::interrupted_after_revision_eviction"])
-        .status()?;
-    assert_eq!(status.code(), Some(37));
-    let s = Store::open(cfg)?;
-    let h = s.height();
-    assert!(h > 1);
-    assert_eq!(s.account(&[1; 20])?.unwrap().nonce, h);
-    assert_eq!(s.clock(), Some([h; 5]));
-    assert_eq!(s.block_hash(), keccak256(&h.to_be_bytes()));
-    assert!(s.finalized().get(h - 1).is_none());
-    s.close()
+    for archive in [false, true] {
+        let (_tmp, mut cfg) = fixture();
+        cfg.archive = archive;
+        let mut child = Command::new(std::env::current_exe()?);
+        child.env_remove("ADN_TEST_ARCHIVE");
+        if archive {
+            child.env("ADN_TEST_ARCHIVE", "1");
+        }
+        let status = child.env(CHILD, &cfg.dir)
+            .args(["--exact", "store::wood::tests::interrupted_after_revision_eviction"])
+            .status()?;
+        assert_eq!(status.code(), Some(37));
+        let s = Store::open(cfg)?;
+        let h = s.height();
+        assert!(h > 1);
+        assert_eq!(s.account(&[1; 20])?.unwrap().nonce, h);
+        assert_eq!(s.clock(), Some([h; 5]));
+        assert_eq!(s.block_hash(), keccak256(&h.to_be_bytes()));
+        assert!(s.finalized().get(h - 1).is_none());
+        s.close()?;
+    }
+    Ok(())
 }

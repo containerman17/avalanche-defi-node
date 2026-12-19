@@ -122,7 +122,8 @@ fn main() -> Result<()> {
             firewood,
         )?;
     }
-    let cfg = Config::existing(&opt.db)?.with_firewood_dir(firewood)?;
+    let mut cfg = Config::existing(&opt.db)?.with_firewood_dir(firewood)?;
+    cfg.archive = opt.archive;
     let net = match cfg.network_id {
         1 => Net::Mainnet,
         5 => Net::Fuji,

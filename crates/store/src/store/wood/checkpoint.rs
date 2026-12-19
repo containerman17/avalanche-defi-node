@@ -157,7 +157,7 @@ pub(super) fn recover(dir: &Path, seed: Block, disk: H256) -> Result<VecDeque<He
         later = Some(b);
         if b.root == disk || !heads.is_empty() {
             heads.push_front(head);
-            if heads.len() == super::REVISIONS {
+            if heads.len() == super::ROOTS {
                 break;
             }
         }

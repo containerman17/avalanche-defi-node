@@ -1,4 +1,4 @@
-use super::{code::Codes, decode_account, decode_slot, slot_key, Block, REVISIONS};
+use super::{code::Codes, decode_account, decode_slot, slot_key, Block};
 use crate::{corrupt, keccak::keccak256, Account, Address, Error, Result, EMPTY_ROOT, H256};
 use firewood::api::ArcDynDbView;
 use std::collections::{HashMap, VecDeque};
@@ -117,35 +117,38 @@ impl View {
 /// Keep this handle outside the execution lock. A requested height is never
 /// silently substituted, even when two consecutive blocks have the same root.
 #[derive(Clone)]
-pub struct Finalized(Arc<RwLock<VecDeque<View>>>);
+pub struct Finalized {
+    views: Arc<RwLock<VecDeque<View>>>,
+    capacity: usize,
+}
 
 impl Finalized {
-    pub(super) fn new(view: View) -> Self {
-        Self(Arc::new(RwLock::new(VecDeque::from([view]))))
+    pub(super) fn new(capacity: usize, view: View) -> Self {
+        Self { views: Arc::new(RwLock::new(VecDeque::from([view]))), capacity }
     }
 
     pub(super) fn publish(&self, view: View) {
-        let mut q = self.0.write().unwrap();
-        if q.len() == REVISIONS {
+        let mut q = self.views.write().unwrap();
+        if q.len() == self.capacity {
             q.pop_front();
         }
         q.push_back(view);
     }
 
     pub(super) fn committed(&self, view: View) {
-        *self.0.write().unwrap().back_mut().unwrap() = view;
+        *self.views.write().unwrap().back_mut().unwrap() = view;
     }
 
     pub fn latest(&self) -> View {
-        self.0.read().unwrap().back().unwrap().clone()
+        self.views.read().unwrap().back().unwrap().clone()
     }
 
     pub fn oldest(&self) -> u64 {
-        self.0.read().unwrap().front().unwrap().height()
+        self.views.read().unwrap().front().unwrap().height()
     }
 
     pub fn get(&self, height: u64) -> Option<View> {
-        let q = self.0.read().unwrap();
+        let q = self.views.read().unwrap();
         let offset = height.checked_sub(q.front()?.height())?;
         q.get(usize::try_from(offset).ok()?).cloned()
     }
