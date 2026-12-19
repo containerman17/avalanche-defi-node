@@ -325,7 +325,7 @@ impl Store {
         if cfg.network_id != seed.network_id {
             return Err(Error::Invalid("incompatible Firewood seed network".into()));
         }
-        let files = dir.join("firewood");
+        let files = &cfg.firewood_dir;
         let meta = fs::symlink_metadata(files.join("firewood.db"))?;
         if !meta.is_file() || meta.nlink() != 1 || meta.permissions().readonly() || files.is_symlink() || dir.is_symlink() {
             return Err(Error::Invalid("Firewood requires a writable private copy".into()));

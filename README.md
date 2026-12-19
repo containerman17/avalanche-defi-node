@@ -4,14 +4,16 @@ Rust Avalanche C-Chain state server for Linux. The native follower tracks P-Chai
 
 ## Start a mainnet node
 
-Build with Rust 1.100.1 or later. Use a new or empty directory on a local SSD. The [Firewood fork](https://github.com/slippage-samurai/firewood/commit/10cca6e167fba63a7a3260d8b9647d9f01a655bf) uses format 9000. Never open shared or hard-linked files.
+Build with Rust 1.100.1 or later. Use a new or empty directory on a local SSD. The [Firewood fork](https://github.com/slippage-samurai/firewood/commit/57fad899ad361d070396762880cb456ff205d31c) uses the `firewood-9000-v2` format. Start with a fresh v2 release when upgrading from v1. Keep old databases separate. Never open shared or hard-linked files.
 
 ```sh
 cargo build --release --locked --bin defi-node
 target/release/defi-node --db state --allow-mainnet --archive
 ```
 
-An empty mainnet directory fetches the [public R2 catalog](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/catalog.json) automatically. Omit `--archive` to download only the newest restartable checkpoint. An archive takes the newest checkpoint covered by the published weeks and executes the remaining archived blocks locally before fetching missing blocks from peers. The first state is October 3, 2026 at height 96,644,300. Each history file covers a continuous range of finalized blocks. The initial file starts at 96,644,301. Checkpoints include Firewood, bytecode, gas and settlement data and P-Chain validator history.
+An empty mainnet directory downloads the [public R2 release](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/december/manifest.json) automatically. Omit `--archive` for a checkpoint without history. The first v2 release starts with state after December 11, 2026 at height 102,803,521. The first replayable block is 102,803,522. The manifest gives the final height of this stopped copy. Restart extends the last week as new blocks arrive.
+
+Use `--firewood-dir /fast/trie` to keep just `firewood.db` on another disk. Supply the same flag on every start and on `snapshot`. Use separate empty directories for the initial restore. To relocate a stopped v2 node, move the entire `state/firewood` directory to that path. The node leaves code, recovery data, history and the follower cache under `--db`. Exports always use the portable path `firewood/firewood.db`.
 
 Use a matching Firewood release in an empty directory. The client checks file sizes and SHA-256 digests, verifies the restored state against its checkpoint and checks the history anchor before installing the database. Allow room for a checkpoint (initially about 66 GB), the signed-block cache during catch-up, the requested history and one temporary week file. A local checkpoint always takes precedence on restart. Clients can connect to `state/state.sock` during catch-up. Supply a trusted manifest explicitly for Fuji.
 
@@ -31,7 +33,7 @@ Omit `--from` for all available weeks. A date includes the covering week through
 
 Send SIGINT or SIGTERM and wait for exit. To prepare a local release from a stopped node with a saved P tip, run `target/release/defi-node snapshot --db state --out release`. Keep the manifest and its files together. The command does no uploading. The old R2 manifest below is for the offline converter only.
 
-On a publisher without space for a second copy, add `--index-only`. This opens and closes the stopped database in place. The output contains the manifest and week predecessor contexts. Upload the contexts from that output directory and only the listed data files from the stopped database. Keep the node stopped until those files have been copied and verified. Publish the manifest last. Never publish the whole node directory.
+On a publisher without space for a second copy, add `--index-only`. This opens and closes the stopped database in place. The output contains the manifest and week predecessor contexts. Upload the contexts from that output directory and only the listed data files from the stopped database. With `--firewood-dir`, take `firewood.db` from that directory and use the manifest path as the upload key. Keep the node stopped until those files have been copied and verified. Publish the manifest last. Never publish the whole node directory.
 
 ## Produce snapshots on a dedicated archive
 

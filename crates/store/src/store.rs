@@ -15,12 +15,15 @@ use wood::{Seed, Wood};
 pub struct Config {
     pub dir: PathBuf,
     pub network_id: u64,
+    pub firewood_dir: PathBuf,
 }
 
 impl Config {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
         Self {
-            dir: dir.into(),
+            firewood_dir: dir.join("firewood"),
+            dir,
             network_id: 1,
         }
     }
@@ -32,7 +35,29 @@ impl Config {
     pub fn existing(dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = dir.into();
         let network_id = Seed::read(&dir)?.network_id;
-        Ok(Self { dir, network_id })
+        Ok(Self {
+            network_id,
+            ..Self::new(dir)
+        })
+    }
+
+    pub fn with_firewood_dir(mut self, path: Option<&Path>) -> Result<Self> {
+        if let Some(path) = path {
+            if path.as_os_str().is_empty() || path.is_symlink() {
+                return Err(Error::Invalid(
+                    "expected a private Firewood directory".into(),
+                ));
+            }
+            if self.firewood_dir.join("firewood.db").try_exists()?
+                && self.firewood_dir.canonicalize()? != path.canonicalize()?
+            {
+                return Err(Error::Invalid(
+                    "both private and default Firewood paths supplied".into(),
+                ));
+            }
+            self.firewood_dir = path.to_owned();
+        }
+        Ok(self)
     }
 }
 
@@ -95,7 +120,7 @@ impl Store {
 
     /// A stopped publisher holds this handle while hashing the committed files.
     pub fn close_locked(self) -> Result<Arc<File>> {
-        let file = File::open(self.cfg.dir.join("firewood/firewood.db"))?;
+        let file = File::open(self.cfg.firewood_dir.join("firewood.db"))?;
         self.fw.close(&file)
     }
 }

@@ -14,6 +14,7 @@ struct Cursor {
 pub struct Outbound {
     dir: PathBuf,
     db: PathBuf,
+    firewood: Option<PathBuf>,
     lock: File,
     cursor: Cursor,
     next: Option<u64>,
@@ -21,6 +22,10 @@ pub struct Outbound {
 
 impl Outbound {
     pub fn open(db: &Path, dir: &Path) -> Result<Self> {
+        Self::open_with_firewood(db, dir, None)
+    }
+
+    pub fn open_with_firewood(db: &Path, dir: &Path, firewood: Option<&Path>) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let db = db.canonicalize()?;
         let dir = dir.canonicalize()?;
@@ -28,6 +33,13 @@ impl Outbound {
             !db.starts_with(&dir) && !dir.starts_with(&db),
             "use separate DB and outbound directories"
         );
+        if let Some(path) = firewood {
+            let ext = path.canonicalize()?;
+            ensure!(
+                !ext.starts_with(&dir) && !dir.starts_with(&ext),
+                "use separate Firewood and outbound directories"
+            );
+        }
         let lock = File::open(&dir)?;
         lock.try_lock()
             .context("another outbound writer is running")?;
@@ -39,6 +51,7 @@ impl Outbound {
         Ok(Self {
             dir,
             db,
+            firewood: firewood.map(Path::to_owned),
             lock,
             cursor,
             next: None,
@@ -106,7 +119,7 @@ impl Outbound {
 
     /// The follower and all readers have been closed. Never copy an active file.
     pub fn checkpoint(&mut self) -> Result<()> {
-        let (state, _lock) = locked_checkpoint(&self.db)?;
+        let (state, _lock) = locked_checkpoint(&self.db, self.firewood.as_deref())?;
         let history = History::open(self.db.join("archive"))?;
         check_head(&history, &state)?;
         let now = history.ranges().last().unwrap().last_timestamp;
@@ -131,7 +144,7 @@ impl Outbound {
             staged(&path, |dir| {
                 let files = state_files(state.p_height)
                     .into_iter()
-                    .map(|name| copy_asset(&self.db, dir, name))
+                    .map(|name| copy_asset(&self.db, self.firewood.as_deref(), dir, name))
                     .collect::<Result<_>>()?;
                 let m = Manifest {
                     version: 1,
@@ -158,9 +171,8 @@ impl Outbound {
     }
 }
 
-fn copy_asset(src: &Path, dest: &Path, path: String) -> Result<Asset> {
-    check_source(src, &path)?;
-    let mut input = File::open(src.join(&path))?;
+fn copy_asset(src: &Path, firewood: Option<&Path>, dest: &Path, path: String) -> Result<Asset> {
+    let mut input = File::open(state_path(src, firewood, &path)?)?;
     let out = dest.join(&path);
     fs::create_dir_all(out.parent().unwrap())?;
     let mut file = File::create_new(out)?;

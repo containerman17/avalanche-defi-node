@@ -15,17 +15,18 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 pub const MAINNET_CATALOG: &str =
-    "https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/catalog.json";
+    "https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/december/manifest.json";
 
+const FIREWOOD: &str = "firewood/firewood.db";
 const STATE: &[&str] = &[
     "checkpoint.json",
-    "firewood/firewood.db",
+    FIREWOOD,
     "firewood.heads",
     "code.bin",
     "code.delta",
@@ -283,11 +284,11 @@ fn state_files(p: Option<u64>) -> Vec<String> {
 }
 
 fn checkpoint(dir: &Path) -> Result<Checkpoint> {
-    locked_checkpoint(dir).map(|(state, _)| state)
+    locked_checkpoint(dir, None).map(|(state, _)| state)
 }
 
-fn locked_checkpoint(dir: &Path) -> Result<(Checkpoint, Arc<File>)> {
-    let config = store::Config::existing(dir)?;
+fn locked_checkpoint(dir: &Path, firewood: Option<&Path>) -> Result<(Checkpoint, Arc<File>)> {
+    let config = store::Config::existing(dir)?.with_firewood_dir(firewood)?;
     let network = config.network_id;
     let p_height = p_height(dir, network)?;
     let store = store::Store::open(config)?;
@@ -397,8 +398,23 @@ fn duplicate(dir: &Path, out: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+// Archive names stay portable even when the live trie is on its own filesystem.
+fn state_path(dir: &Path, firewood: Option<&Path>, name: &str) -> Result<PathBuf> {
+    let (base, local) = match (firewood, name) {
+        (Some(path), FIREWOOD) => (path, "firewood.db"),
+        _ => (dir, name),
+    };
+    ensure!(!base.is_symlink(), "symlink in state directory");
+    check_source(base, local)?;
+    Ok(base.join(local))
+}
+
 fn describe(dir: &Path, path: String) -> Result<Asset> {
-    let mut file = File::open(dir.join(&path))?;
+    describe_file(&dir.join(&path), path)
+}
+
+fn describe_file(src: &Path, path: String) -> Result<Asset> {
+    let mut file = File::open(src)?;
     let mut digest = Sha256::new();
     let bytes = std::io::copy(&mut file, &mut digest)?;
     Ok(Asset {
@@ -536,21 +552,23 @@ fn make_weeks(db: &Path, source: &Path, dir: &Path, state: &Checkpoint) -> Resul
 
 /// Produce a self-contained release in a new directory, with no node identity.
 pub fn create(db: &Path, out: &Path) -> Result<()> {
-    export(db, out, true)
+    export(db, out, true, None)
 }
 
 /// Generate only a manifest and the predecessor contexts. Keep the node stopped
 /// until the files named by the manifest have been uploaded and verified.
 pub fn index(db: &Path, out: &Path) -> Result<()> {
-    export(db, out, false)
+    export(db, out, false, None)
 }
 
-fn export(db: &Path, out: &Path, copy: bool) -> Result<()> {
+pub fn export(db: &Path, out: &Path, copy: bool, firewood: Option<&Path>) -> Result<()> {
     ensure!(
         !db.is_symlink() && !db.join("HALT").try_exists()?,
         "invalid or halted database"
     );
-    let network = store::Config::existing(db)?.network_id;
+    let network = store::Config::existing(db)?
+        .with_firewood_dir(firewood)?
+        .network_id;
     let p = p_height(db, network)?;
     staged(out, |dir| {
         let paths = state_files(p);
@@ -559,21 +577,22 @@ fn export(db: &Path, out: &Path, copy: bool) -> Result<()> {
             lock.try_lock()
                 .context("stop the node before taking a snapshot")?;
             for name in &paths {
-                duplicate(db, dir, name)?;
+                let src = state_path(db, firewood, name)?;
+                let dest = dir.join(name);
+                fs::create_dir_all(dest.parent().unwrap())?;
+                fs::copy(src, dest)?;
             }
             (dir, checkpoint(dir)?, lock)
         } else {
-            for name in &paths {
-                check_source(db, name)?;
-            }
-            let (state, lock) = locked_checkpoint(db)?;
+            let (state, lock) = locked_checkpoint(db, firewood)?;
             (db, state, lock)
         };
         ensure!(p == state.p_height, "P checkpoint changed during export");
         let weeks = make_weeks(db, source, dir, &state)?;
+        let split = if copy { None } else { firewood };
         let files = paths
             .into_iter()
-            .map(|p| describe(source, p))
+            .map(|p| describe_file(&state_path(source, split, &p)?, p))
             .collect::<Result<_>>()?;
         let manifest = Manifest {
             version: 1,
@@ -871,6 +890,16 @@ fn check_anchor(history: &History, state: &Checkpoint) -> Result<()> {
 
 /// Restore a local or HTTP(S) release, selecting whole weeks by UTC chain date.
 pub fn restore(db: &Path, manifest: &str, archive: bool, from: Option<&str>) -> Result<()> {
+    restore_to(db, manifest, archive, from, None)
+}
+
+pub fn restore_to(
+    db: &Path,
+    manifest: &str,
+    archive: bool,
+    from: Option<&str>,
+    firewood: Option<&Path>,
+) -> Result<()> {
     let source = Source::new(manifest);
     ensure!(
         !db.is_symlink()
@@ -894,16 +923,20 @@ pub fn restore(db: &Path, manifest: &str, archive: bool, from: Option<&str>) -> 
         manifest.state.height,
         selected.len()
     );
-    stage_into(db, true, |dir| {
+    let populate = |dir: &Path, split: Option<&Path>| -> Result<()> {
         for f in &manifest.files {
             let mut asset = f.clone();
             if manifest.version == 2 {
                 asset.path = format!("{}/{}", manifest.state.height, f.path);
             }
-            source.fetch(dir, &asset, &f.path)?;
+            if let (Some(ext), FIREWOOD) = (split, f.path.as_str()) {
+                source.fetch(ext, &asset, "firewood.db")?;
+            } else {
+                source.fetch(dir, &asset, &f.path)?;
+            }
         }
         ensure!(
-            checkpoint(dir)? == manifest.state,
+            locked_checkpoint(dir, split)?.0 == manifest.state,
             "release checkpoint mismatch"
         );
         if let Some(start) = selected.first() {
@@ -933,6 +966,19 @@ pub fn restore(db: &Path, manifest: &str, archive: bool, from: Option<&str>) -> 
             }
         }
         Ok(())
+    };
+    // Stage on each destination device. The checkpoint in db is installed last.
+    stage_into(db, true, |dir| match firewood {
+        None => populate(dir, None),
+        Some(target) => {
+            ensure!(
+                !target.as_os_str().is_empty()
+                    && !target.starts_with(db)
+                    && !db.starts_with(target),
+                "use separate database and Firewood directories"
+            );
+            stage_into(target, true, |split| populate(dir, Some(split)))
+        }
     })
 }
 
@@ -1218,6 +1264,49 @@ pub(crate) mod tests {
             duplicate(&src, &out, &asset.path)?;
         }
         restore(&path.join("restored"), file.to_str().unwrap(), true, None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn separate_firewood_device_keeps_release_paths_portable() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let src = dir.join("src");
+        timed_fixture(&src, 86400)?;
+        let release = dir.join("release");
+        create(&src, &release)?;
+        let file = release.join(MANIFEST);
+        let manifest = file.to_str().unwrap();
+        let db = dir.join("db");
+        let fast = dir.join("fast");
+        fs::create_dir(&fast)?;
+        restore_to(&db, manifest, true, None, Some(&fast))?;
+        assert!(!db.join(FIREWOOD).exists());
+        assert!(fast.join("firewood.db").is_file());
+        assert!(store::Store::open(store::Config::existing(&db)?).is_err());
+        let original = locked_checkpoint(&db, Some(&fast))?.0;
+        assert_eq!(original, checkpoint(&src)?);
+        let copy = dir.join("portable");
+        export(&db, &copy, true, Some(&fast))?;
+        assert_eq!(checkpoint(&copy)?, original);
+        let index = dir.join("index");
+        export(&db, &index, false, Some(&fast))?;
+        let m: Manifest = serde_json::from_reader(File::open(index.join(MANIFEST))?)?;
+        assert_eq!(m.state, original);
+        assert!(m.files.iter().any(|f| f.path == FIREWOOD));
+        let out = dir.join("out");
+        let mut queue = Outbound::open_with_firewood(&db, &out, Some(&fast))?;
+        assert!(queue.resume(&History::open(db.join("archive"))?)?);
+        queue.checkpoint()?;
+        assert_eq!(checkpoint(&out.join("firewood-3"))?, original);
+        let other = dir.join("other");
+        assert!(restore_to(&other, manifest, false, None, Some(&fast)).is_err());
+        assert!(!other.exists());
+        assert_eq!(locked_checkpoint(&db, Some(&fast))?.0, original);
+        let bad = dir.join("bad");
+        fs::remove_dir_all(release.join(week_path(2)))?;
+        assert!(restore_to(&other, manifest, true, None, Some(&bad)).is_err());
+        assert!(!other.exists() && !bad.exists());
         Ok(())
     }
 

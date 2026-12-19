@@ -6,8 +6,8 @@ license-file = "../../LICENSE.md"
 repository = "https://github.com/containerman17/avalanche-defi-node"
 
 [dependencies]
-firewood = { git = "https://github.com/slippage-samurai/firewood", rev = "10cca6e167fba63a7a3260d8b9647d9f01a655bf" }
-firewood-storage = { git = "https://github.com/slippage-samurai/firewood", rev = "10cca6e167fba63a7a3260d8b9647d9f01a655bf" }
+firewood = { git = "https://github.com/slippage-samurai/firewood", rev = "57fad899ad361d070396762880cb456ff205d31c" }
+firewood-storage = { git = "https://github.com/slippage-samurai/firewood", rev = "57fad899ad361d070396762880cb456ff205d31c" }
 alloy-rlp = "0.3"
 serde_json = "1"
 hex = "0.4"

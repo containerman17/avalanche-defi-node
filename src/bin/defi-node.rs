@@ -9,12 +9,14 @@ use sae::net::Net;
 use std::{env, fs, path::PathBuf, sync::atomic::Ordering::Relaxed};
 use store::{Config, Store};
 
-const HELP: &str = "defi-node --db DIR [--socket PATH] [--archive [--from YYYY-MM-DD]]
+const HELP: &str =
+    "defi-node --db DIR [--firewood-dir DIR] [--socket PATH] [--archive [--from YYYY-MM-DD]]
           [--manifest PATH_OR_URL] [--net mainnet|fuji] [--allow-mainnet]
           [--p-snapshot PATH] [--quiet] [--serve-only] [--rpc IP:PORT]
           [--pause-node-and-copy-snapshots-to DIR]
-defi-node snapshot --db STOPPED_DIR --out NEW_DIR [--index-only]
+defi-node snapshot --db STOPPED_DIR [--firewood-dir DIR] --out NEW_DIR [--index-only]
 
+--firewood-dir puts firewood.db in a dedicated directory on another disk.
 An empty mainnet directory downloads the public R2 catalog unless overridden.
 --pause-node-and-copy-snapshots-to requires an archive follower. Every three
 chain days it closes the node, including the socket and RPC, copies the
@@ -23,6 +25,7 @@ checkpoint, then resumes. Completed UTC weeks are exported separately.";
 #[derive(Default)]
 struct Options {
     db: PathBuf,
+    firewood: Option<PathBuf>,
     socket: PathBuf,
     rpc: Option<std::net::SocketAddr>,
     out: Option<PathBuf>,
@@ -61,6 +64,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             "--db" => opt.db = value()?.into(),
+            "--firewood-dir" => opt.firewood = Some(value()?.into()),
             "--out" if export => opt.out = Some(value()?.into()),
             "--index-only" if export => opt.index_only = true,
             _ if export => bail!("unknown snapshot argument {arg}"),
@@ -85,13 +89,10 @@ fn main() -> Result<()> {
         }
     }
     ensure!(!opt.db.as_os_str().is_empty(), "--db required");
+    let firewood = opt.firewood.as_deref();
     if export {
         let out = opt.out.context("--out required")?;
-        return if opt.index_only {
-            snapshot::index(&opt.db, &out)
-        } else {
-            snapshot::create(&opt.db, &out)
-        };
+        return snapshot::export(&opt.db, &out, !opt.index_only, firewood);
     }
     if opt.socket.as_os_str().is_empty() {
         opt.socket = opt.db.join("state.sock");
@@ -113,9 +114,15 @@ fn main() -> Result<()> {
                 (!matches!(opt.net, Some(Net::Fuji))).then(|| snapshot::MAINNET_CATALOG.to_owned())
             })
             .context("supply --manifest PATH_OR_URL for Fuji")?;
-        snapshot::restore(&opt.db, &manifest, opt.archive, opt.from.as_deref())?;
+        snapshot::restore_to(
+            &opt.db,
+            &manifest,
+            opt.archive,
+            opt.from.as_deref(),
+            firewood,
+        )?;
     }
-    let cfg = Config::existing(&opt.db)?;
+    let cfg = Config::existing(&opt.db)?.with_firewood_dir(firewood)?;
     let net = match cfg.network_id {
         1 => Net::Mainnet,
         5 => Net::Fuji,
@@ -143,10 +150,10 @@ fn main() -> Result<()> {
     let mut outbound = opt
         .outbound
         .as_deref()
-        .map(|dir| snapshot::Outbound::open(&opt.db, dir))
+        .map(|dir| snapshot::Outbound::open_with_firewood(&opt.db, dir, firewood))
         .transpose()?;
     while !STOP.load(Relaxed) {
-        let mut db = Store::open(Config::existing(&opt.db)?)?;
+        let mut db = Store::open(cfg.clone())?;
         let result = run(&mut db, &opt, net, outbound.as_mut());
         if let Err(e) = db.close() {
             bail!("Firewood close: {e}, run result: {result:?}");

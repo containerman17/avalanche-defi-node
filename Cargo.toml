@@ -51,5 +51,5 @@ opt-level = 1
 opt-level = 3
 
 [dev-dependencies]
-firewood = { git = "https://github.com/slippage-samurai/firewood", rev = "10cca6e167fba63a7a3260d8b9647d9f01a655bf" }
-firewood-storage = { git = "https://github.com/slippage-samurai/firewood", rev = "10cca6e167fba63a7a3260d8b9647d9f01a655bf" }
+firewood = { git = "https://github.com/slippage-samurai/firewood", rev = "57fad899ad361d070396762880cb456ff205d31c" }
+firewood-storage = { git = "https://github.com/slippage-samurai/firewood", rev = "57fad899ad361d070396762880cb456ff205d31c" }
