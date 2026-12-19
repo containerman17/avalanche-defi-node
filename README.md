@@ -8,10 +8,29 @@ Build with Rust 1.100.1 or later. Use a new or empty directory on a local SSD. T
 
 ```sh
 cargo build --release --locked --bin defi-node
-target/release/defi-node --db state --allow-mainnet --archive
 ```
 
-An empty mainnet directory downloads the [public R2 catalog](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/catalog.json) automatically. The archive starts after the October 3, 2026 checkpoint at height 96,644,300. An archive restore picks the newest checkpoint covered by continuous sealed history and replays the suffix. Omit `--archive` for the newest checkpoint alone. Both modes follow peers from there.
+### Pruned node
+
+```sh
+target/release/defi-node --db state --allow-mainnet
+```
+
+**Temporary default through December 20, 2026 (JST).** An empty mainnet directory automatically downloads the [December 19 checkpoint at height 103,522,238](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/temporary-until-2026-12-20/manifest.json). It is outside the rolling catalog while the publisher catches up. This build keeps that URL until updated. Each worker needs its own writable directory and about 66 GB plus room for catch-up and growth. Restarts reuse the existing database.
+
+For an older build with Firewood 9000 v2 support, pass the linked URL with `--manifest` on first start. For a manual copy, fetch only the seven entries in the manifest's top-level `files` array relative to the manifest URL. Preserve the directory structure and verify each byte count and SHA-256 before starting. Use `manifest.state.height` for the saved tip. The seed in `checkpoint.json` can be older.
+
+Keep `code.bin` (base EVM contract bytecode) and `code.delta` (later additions) together with Firewood. A pruned node skips `weeks`, `archive/` and `contexts/`. The rolling catalog's `history/FIRST-LAST.bin` files are sealed weekly archive bundles. They are unrelated to contract bytecode.
+
+### Archive node
+
+```sh
+target/release/defi-node --db archive-state --allow-mainnet --archive
+```
+
+Fresh archives use the [public R2 catalog](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/catalog.json). History starts after the October 3, 2026 checkpoint at height 96,644,300. An archive restore picks the newest checkpoint covered by continuous sealed history and replays the suffix. To bootstrap a shorter archive starting after height 102,803,521, pass the temporary manifest explicitly with `--archive`. That standalone release includes the week in progress as individual files. Both modes follow peers after restore.
+
+### Storage and verification
 
 Use `--firewood-dir /fast/trie` to keep just `firewood.db` on another disk. Supply the same flag on every start and on `snapshot`. Use separate empty directories for the initial restore. To relocate a stopped v2 node, move the entire `state/firewood` directory to that path. The node leaves code, recovery data, history and the follower cache under `--db`. Exports always use the portable path `firewood/firewood.db`.
 
@@ -19,7 +38,7 @@ Use a matching Firewood release in an empty directory. The client checks file si
 
 ## Checkpoints and restarts
 
-A fresh checkpoint contains `checkpoint.json`, `code.bin` and `firewood/firewood.db`. Verify the publisher's hashes before opening. The follower needs accepted blocks starting 256 heights before the checkpoint and a descendant that settles its exact root. On an interrupted catch-up the follower rechecks saved signed blocks against a fresh peer poll and downloads missing ranges. Allow temporary space for these blocks in `follower/backfill.tmp`. The file is removed after a successful round. An existing directory is reused on restart. Use `--serve-only` for local reads with networking disabled. `--net mainnet` or `--net fuji` optionally checks the checkpoint network. Mainnet networking requires `--allow-mainnet`.
+A published checkpoint includes `checkpoint.json`, `firewood/firewood.db`, `firewood.heads`, `code.bin`, `code.delta`, `follower/p-tip.txt` and its matching `follower/pchain/snapshot-HEIGHT.txt`. Keep the files from one release together. The follower needs accepted blocks starting 256 heights before the checkpoint and a descendant that settles its exact root. On an interrupted catch-up the follower rechecks saved signed blocks against a fresh peer poll and downloads missing ranges. Allow temporary space for these blocks in `follower/backfill.tmp`. The file is removed after a successful round. An existing directory is reused on restart. Use `--serve-only` for local reads with networking disabled. `--net mainnet` or `--net fuji` optionally checks the checkpoint network. Mainnet networking requires `--allow-mainnet`.
 
 Use `--archive` on every run of an archive. A release with no existing weeks starts recording at the first checkpoint successor. Omit `--from` in that case. Validator history must cover the parent P height of the first archived block. The follower uses the compact P history in a restored release automatically. For a bare seed you can supply `--p-snapshot FILE` and repeat that option through the first successful bootstrap. The built-in mainnet P seed is too recent for October 3. Missing historical weights stop ingestion.
 
@@ -31,7 +50,7 @@ target/release/defi-node --db restored --manifest release/manifest.json --archiv
 
 Omit `--from` for all available weeks. A date includes the covering week through the release head. Omit both archive flags for current state only. Existing databases resume locally. Download selection applies to first restore only.
 
-Send SIGINT or SIGTERM and wait for exit. To prepare a local release from a stopped node with a saved P tip, run `target/release/defi-node snapshot --db state --out release`. Keep the manifest and its files together. The command does no uploading. The old R2 manifest below is for the offline converter only.
+Send SIGINT or SIGTERM and wait for exit. To prepare a local release from a stopped node with a saved P tip, run `target/release/defi-node snapshot --db state --out release`. Keep the manifest and its files together. The command does no uploading.
 
 On a publisher without space for a second copy, add `--index-only`. This opens and closes the stopped database in place. The output contains the manifest and week predecessor contexts. Upload the contexts from that output directory and only the listed data files from the stopped database. With `--firewood-dir`, take `firewood.db` from that directory and use the manifest path as the upload key. Keep the node stopped until those files have been copied and verified. Publish the manifest last. Never publish the whole node directory.
 

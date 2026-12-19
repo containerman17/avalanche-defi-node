@@ -9,6 +9,11 @@ use sae::net::Net;
 use std::{env, fs, path::PathBuf, sync::atomic::Ordering::Relaxed};
 use store::{Config, Store};
 
+// TODO after 2026-12-20: restore MAINNET_CATALOG for pruned nodes once
+// the rolling checkpoint leaves room for catch-up on an 80 GB SSD.
+const TEMPORARY_MAINNET_CHECKPOINT: &str =
+    "https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/temporary-until-2026-12-20/manifest.json";
+
 const HELP: &str =
     "defi-node --db DIR [--firewood-dir DIR] [--socket PATH] [--archive [--from YYYY-MM-DD]]
           [--manifest PATH_OR_URL] [--net mainnet|fuji] [--allow-mainnet]
@@ -17,7 +22,8 @@ const HELP: &str =
 defi-node snapshot --db STOPPED_DIR [--firewood-dir DIR] --out NEW_DIR [--index-only]
 
 --firewood-dir puts firewood.db in a dedicated directory on another disk.
-An empty mainnet directory downloads the public R2 catalog unless overridden.
+An empty mainnet directory downloads the December 19 checkpoint for pruned
+nodes or the rolling catalog for archives. Override either with --manifest.
 --pause-node-and-copy-snapshots-to requires an archive follower. Every three
 chain days it closes the node, including the socket and RPC, copies the
 checkpoint, then resumes. Completed UTC weeks are exported separately.";
@@ -110,8 +116,10 @@ fn main() -> Result<()> {
             .manifest
             .clone()
             .or_else(|| env::var("ADN_MANIFEST").ok())
-            .or_else(|| {
-                (!matches!(opt.net, Some(Net::Fuji))).then(|| snapshot::MAINNET_CATALOG.to_owned())
+            .or_else(|| match (opt.net, opt.archive) {
+                (Some(Net::Fuji), _) => None,
+                (_, true) => Some(snapshot::MAINNET_CATALOG.to_owned()),
+                (_, false) => Some(TEMPORARY_MAINNET_CHECKPOINT.to_owned()),
             })
             .context("supply --manifest PATH_OR_URL for Fuji")?;
         snapshot::restore_to(
