@@ -18,6 +18,8 @@ target/release/defi-node --db state --allow-mainnet
 
 **Temporary default through December 20, 2026 (JST).** An empty mainnet directory automatically downloads the [December 19 checkpoint at height 103,522,238](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/temporary-until-2026-12-20/manifest.json). It is outside the rolling catalog while the publisher catches up. This build keeps that URL until updated. Each worker needs its own writable directory and about 66 GB plus room for catch-up and growth. Restarts reuse the existing database.
 
+In a container, mount a writable parent directory at `/state` and pass `--db /state/db`. First restore creates a sibling staging directory and renames it into place. A mount directly at the database path prevents that rename. Expose the socket separately with `--socket /ipc/state.sock` when sharing it with other containers.
+
 For an older build with Firewood 9000 v2 support, pass the linked URL with `--manifest` on first start. For a manual copy, fetch only the seven entries in the manifest's top-level `files` array relative to the manifest URL. Preserve the directory structure and verify each byte count and SHA-256 before starting. Use `manifest.state.height` for the saved tip. The seed in `checkpoint.json` can be older.
 
 Keep `code.bin` (base EVM contract bytecode) and `code.delta` (later additions) together with Firewood. A pruned node skips `weeks`, `archive/` and `contexts/`. The rolling catalog's `history/FIRST-LAST.bin` files are sealed weekly archive bundles. They are unrelated to contract bytecode.
