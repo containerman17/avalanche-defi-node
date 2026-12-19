@@ -439,7 +439,10 @@ mod tests {
         assert_eq!(receive(&mut early)?[0], HEAD);
         let backfill = receive(&mut early)?;
         assert_eq!((backfill[0], backfill[9]), (EXECUTED, 1));
-        assert_eq!(receive(&mut early)?[0], FINALIZED);
+        let backfill_final = receive(&mut early)?;
+        assert_eq!(backfill_final[0], FINALIZED);
+        assert_eq!(&backfill_final[9..41], &history.block(2)?.unwrap().hash);
+        assert_eq!(&backfill_final[41..], &0u32.to_le_bytes());
         assert_eq!(receive(&mut early)?, live);
         assert_eq!(live[9], 0);
         let raw = history.block(3)?.unwrap().inner;
@@ -447,8 +450,9 @@ mod tests {
         assert_eq!(receive(&mut early)?, schedule);
         let finality = receive(&mut early)?;
         assert_eq!(receive(&mut mid)?, finality);
-        assert_eq!(finality.len(), 9 + 32);
-        assert_eq!(&finality[9..], &tip.hash);
+        assert_eq!(finality[0], FINALIZED);
+        assert_eq!(&finality[9..41], &tip.hash);
+        assert_eq!(&finality[41..], &0u32.to_le_bytes());
         let reply = rpc
             .handle(serde_json::json!({
                 "jsonrpc":"2.0", "id":1, "method":"eth_getBlockReceipts",

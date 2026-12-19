@@ -85,12 +85,14 @@ All integers are little endian except 32-byte EVM values, which are big endian. 
 |---|---|
 | `0x90 HEAD` | Post-block clock, finalized header RLP blob, remaining prior hashes in descending height order |
 | `0x91 EXECUTED` | Backfill flag, post-block clock, exact inner block RLP blob, state changes |
-| `0x92 FINALIZED` | Inner block hash |
+| `0x92 FINALIZED` | Inner block hash, receipt count, receipts in transaction order |
 | `0x93 TURN` | Preferred inner hash, next proposer ID (20 bytes), slot u64. Only the hash if unroutable. Empty if preference was lost. |
 
 Read HEAD once the node has validated the checkpoint context. The header gives height H and H−1's hash. The remaining hashes run from H−2 down through max(0, H−256). The clock is three u64 values in order, seconds, fraction and excess. Recover its configuration from the matching header's target and minimum price exponents. For the actual execution base fee, use `sae::clock::step(&parent_clock, &header, 0)?.base_fee`. The signed header carries a bound.
 
 Outstanding verified executions follow HEAD in parent-first order, then the current turn if known. Decode the inner block with `sae::header::decode_block` for height, hash, parent and ordered transactions. EXECUTED describes a successful retained candidate or a backfill block. Every FINALIZED has a matching EXECUTED on the connection. Discard incompatible branches after finalization. Follow TURN for preference even if the height stays the same. A turn can disappear or change without a block.
+
+FINALIZED streams one receipt per transaction in the matching EXECUTED block, including failed transactions and backfill. An empty block has a zero count. Each receipt contains a status byte (1 success, 0 failure), billed gas used by this transaction as u64, then a log count and the logs in execution order. Each log contains the emitting address (20 bytes), topic count, topics (32 bytes each) and a data blob. All counts and blob lengths are u32. Match transactions by position and number logs consecutively from zero across the block. Readers that only need the hash can skip the rest of the frame. Live receipts work with HTTP disabled.
 
 State changes start with an account count. For each account read address (20 bytes), change (u8, 0 unchanged, 1 deleted, 2 set), account only for 2, storage wipe flag, slot count and pairs of normalized slot and value (32 bytes each). Apply wipes before assignments. Zero clears a slot. Finish with a code count and pairs of code hash and deployed runtime code blob. An account is nonce u64, balance (32 bytes), code hash and multicoin flag.
 
@@ -126,7 +128,7 @@ HTTP is off by default. Add `--rpc 127.0.0.1:9650` for a trusted local endpoint.
 | Recent or archived results | `eth_getBlockReceipts`, `eth_getLogs` |
 | Archived execution | `eth_call`, `eth_estimateGas`, `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash` |
 
-With HTTP enabled, the node keeps the latest 256 execution results in memory. Request `eth_getBlockReceipts` by inner hash as soon as FINALIZED arrives. Logs and receipts from live execution are ready before that notice. A pruned restart begins with an empty receipt window. A missing receipt set returns null and a log range with a gap returns an error. Use an archive for backtests.
+With HTTP enabled, the node also keeps the latest 256 execution results in memory. Use `eth_getBlockReceipts` for missed blocks by height or inner hash. A pruned restart begins with an empty receipt window. A missing receipt set returns null and a log range with a gap returns an error. Use an archive for backtests.
 
 For a cold inventory, GET `/inventory/H` on the same HTTP port using a decimal finalized height. A missing live view returns HTTP 404. Decode the chunked octet stream as the 32-byte block hash followed by tagged records. Tag 3 precedes a known runtime code hash. Tag 2 precedes three 32-byte words, the address hash, slot hash and nonzero value. Fetch code with READ at H. Pin dependent requests to H and discard the whole build on a mismatched hash, an expired view or an incomplete HTTP body. Use a separate `--serve-only` copy for long builds.
 

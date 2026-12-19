@@ -117,11 +117,63 @@ impl Frame {
         }
         f
     }
+
+    pub fn finalized(item: &Executed) -> Self {
+        let mut f = Frame::new(FINALIZED, 0);
+        f.bytes(&item.block.hash.0);
+        // EXECUTED already carries each signed transaction in receipt order.
+        f.count(item.receipts.len());
+        for tx in &item.receipts {
+            f.receipt(tx.status, tx.gas_used, tx.receipt.logs());
+        }
+        f
+    }
+
+    fn receipt(&mut self, success: bool, gas_used: u64, logs: &[alloy_primitives::Log]) {
+        self.byte(u8::from(success));
+        self.num(gas_used);
+        self.count(logs.len());
+        for log in logs {
+            self.bytes(log.address.as_slice());
+            self.count(log.data.topics().len());
+            for topic in log.data.topics() {
+                self.bytes(topic.as_slice());
+            }
+            self.blob(&log.data.data);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn receipt_boundaries_preserve_empty_and_indexed_logs() {
+        use alloy_primitives::{Address, Bytes, Log, B256};
+        let logs = [
+            Log::new(Address::repeat_byte(1), vec![], Bytes::new()).unwrap(),
+            Log::new(
+                Address::repeat_byte(2),
+                vec![B256::repeat_byte(3), B256::repeat_byte(4)],
+                Bytes::from_static(&[5, 0, 6]),
+            )
+            .unwrap(),
+        ];
+        let mut f = Frame(Vec::new());
+        f.receipt(false, 21_000, &[]);
+        f.receipt(true, 0x100000002, &logs);
+        let mut expected = vec![0, 8, 82, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        expected.extend([1, 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
+        expected.extend([1; 20]);
+        expected.extend([0; 8]);
+        expected.extend([2; 20]);
+        expected.extend([2, 0, 0, 0]);
+        expected.extend([3; 32]);
+        expected.extend([4; 32]);
+        expected.extend([3, 0, 0, 0, 5, 0, 6]);
+        assert_eq!(f.0, expected);
+    }
+
     #[test]
     fn framing_and_truncated_keys() {
         let mut f = Frame::new(READ, 7);

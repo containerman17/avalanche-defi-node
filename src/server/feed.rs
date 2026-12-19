@@ -194,9 +194,7 @@ impl Feed {
                 .retain(|p| live.contains(&p.parent) && live.insert(p.hash));
         }
         if !self.clients.is_empty() {
-            let mut f = Frame::new(wire::FINALIZED, 0);
-            f.bytes(&b.hash.0);
-            self.push(f);
+            self.push(Frame::finalized(item));
         }
         Ok(())
     }
