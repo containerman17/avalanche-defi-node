@@ -21,7 +21,7 @@ use std::{
 };
 
 pub const MAINNET_CATALOG: &str =
-    "https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/december/manifest.json";
+    "https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/catalog.json";
 
 const FIREWOOD: &str = "firewood/firewood.db";
 const STATE: &[&str] = &[
@@ -730,6 +730,7 @@ impl<'a> Source<'a> {
         let remote = manifest.starts_with("https://") || manifest.starts_with("http://");
         let web = remote.then(|| {
             ureq::AgentBuilder::new()
+                .user_agent(concat!("avalanche-defi-node/", env!("CARGO_PKG_VERSION")))
                 .timeout_connect(Duration::from_secs(30))
                 .timeout_read(Duration::from_secs(120))
                 .build()
