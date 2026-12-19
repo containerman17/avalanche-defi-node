@@ -4,7 +4,16 @@ Rust Avalanche C-Chain state server for Linux. The native follower tracks P-Chai
 
 ## Start a mainnet node
 
-Build with Rust 1.100.1 or later. Use a new or empty directory on a local SSD. The [Firewood fork](https://github.com/slippage-samurai/firewood/commit/57fad899ad361d070396762880cb456ff205d31c) uses the `firewood-9000-v2` format. Start with a fresh v2 release when upgrading from v1. Keep old databases separate. Never open shared or hard-linked files.
+Each commit on `main` [builds a Linux amd64 image](https://github.com/containerman17/avalanche-defi-node/actions/workflows/container.yml). Use the full Git commit SHA as the image tag to pin a build. The `latest` tag follows the head of `main` after the startup check passes.
+
+```sh
+docker run --name defi-node --volume defi-state:/state \
+  ghcr.io/containerman17/avalanche-defi-node:latest
+```
+
+The image runs as UID and GID 65532 and defaults to `--db /state/db --allow-mainnet`. Keep the volume on restart. For a bind mount, make the parent writable by that user. To share the socket, mount a separate directory at `/ipc` and supply the full argument list `--db /state/db --allow-mainnet --socket /ipc/state.sock`.
+
+Build locally with `docker build -t defi-node .` or compile the binary with Rust 1.100.1 or later. Use a new or empty directory on a local SSD. The [Firewood fork](https://github.com/slippage-samurai/firewood/commit/57fad899ad361d070396762880cb456ff205d31c) uses the `firewood-9000-v2` format. Start with a fresh v2 release when upgrading from v1. Keep old databases separate. Never open shared or hard-linked files.
 
 ```sh
 cargo build --release --locked --bin defi-node
@@ -18,7 +27,7 @@ target/release/defi-node --db state --allow-mainnet
 
 **Temporary default through December 20, 2026 (JST).** An empty mainnet directory automatically downloads the [December 19 checkpoint at height 103,522,238](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/temporary-until-2026-12-20/manifest.json). It is outside the rolling catalog while the publisher catches up. This build keeps that URL until updated. Each worker needs its own writable directory and about 66 GB plus room for catch-up and growth. Restarts reuse the existing database.
 
-In a container, mount a writable parent directory at `/state` and pass `--db /state/db`. First restore creates a sibling staging directory and renames it into place. A mount directly at the database path prevents that rename. Expose the socket separately with `--socket /ipc/state.sock` when sharing it with other containers.
+In a container, mount a writable parent directory at `/state` and pass `--db /state/db`. First restore creates a sibling staging directory and renames it into place. A mount directly at the database path prevents that rename.
 
 For an older build with Firewood 9000 v2 support, pass the linked URL with `--manifest` on first start. For a manual copy, fetch only the seven entries in the manifest's top-level `files` array relative to the manifest URL. Preserve the directory structure and verify each byte count and SHA-256 before starting. Use `manifest.state.height` for the saved tip. The seed in `checkpoint.json` can be older.
 
