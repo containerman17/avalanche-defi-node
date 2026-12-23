@@ -76,10 +76,8 @@ impl Shared {
         self.observer.as_deref().filter(|o| o.wants_archive())
     }
     fn clear_target(&self) {
-        let old = self.target.lock().unwrap().take();
-        if old.is_some() {
-            if let Some(o) = &self.observer { o.unavailable(); }
-        }
+        self.target.lock().unwrap().take();
+        if let Some(o) = &self.observer { o.unavailable(); }
     }
     fn stop(&self) {
         if self.stopped.swap(true, Ordering::Relaxed) { return }
@@ -134,6 +132,12 @@ pub struct Sent {
 }
 
 impl TxOut {
+    /// The writer may have switched wrappers before the new forecast reached observers.
+    pub fn is_preferred(&self, id: [u8; 32], child_p_height: u64) -> bool {
+        !self.shared.stopping() && self.shared.target.lock().unwrap().as_ref()
+            .is_some_and(|t| t.head.id == id && t.child_p_height == child_p_height)
+    }
+
     pub fn send_tx(&self, raw: &[u8]) -> Result<Sent> {
         self.submit(&[raw])
     }

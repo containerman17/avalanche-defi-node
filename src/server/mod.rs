@@ -3,6 +3,7 @@
 mod feed;
 mod recent;
 mod socket;
+mod template;
 use anyhow::{ensure, Context, Result};
 use follower::{ArchiveMeta, BlockInfo, Forecast, Observer};
 use history::{Change, History};
@@ -295,7 +296,7 @@ impl Events for Hub {
         // A client can request the receipts by hash on receipt of FINALIZED.
         let archive = self.state.archive.as_ref().filter(|_| !already_archived);
         if archive.is_none() && !self.state.recent.enabled() {
-            return self.feed.lock().unwrap().finalized(item);
+            return self.feed.lock().unwrap().finalized(item, current.root());
         }
         let block = history::Block {
             height: b.height,
@@ -334,7 +335,7 @@ impl Events for Hub {
             .collect();
         let results = Arc::new(recent::Results { block, receipts });
         self.state.recent.publish(&results);
-        self.feed.lock().unwrap().finalized(item)?;
+        self.feed.lock().unwrap().finalized(item, current.root())?;
         if let Some(history) = archive {
             let meta = binding.metadata.context("missing proposer wrapper")?;
             let mut block = results.block.clone();

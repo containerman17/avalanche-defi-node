@@ -3,6 +3,7 @@ use avanet::Id;
 use pchain::{NodeId, PChain, ValidatorSet};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockInfo {
@@ -26,7 +27,11 @@ pub struct ArchiveMeta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Forecast {
     pub head: BlockInfo,
+    pub parent_time_s: u64,
+    pub parent_p_height: u64,
+    pub parent_epoch: Option<(u64, u64, i64)>,
     pub p_height: u64,
+    pub child_p_height: u64,
     pub slots: Vec<ForecastSlot>,
 }
 
@@ -53,10 +58,30 @@ pub trait Observer: Send + Sync {
     fn unavailable(&self) {}
 }
 
+// PlatformVM GetMinimumHeight uses local acceptance times, including during catch-up.
+#[derive(Default)]
+pub(crate) struct RecentP(VecDeque<(Instant, u64)>);
+
+impl RecentP {
+    pub fn accepted(&mut self, now: Instant, height: u64) {
+        self.0.push_back((now, height));
+        if self.0.len() > 64 { self.0.pop_front(); }
+    }
+
+    pub fn child_height(&mut self, now: Instant, tip: u64, parent: u64) -> u64 {
+        while self.0.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(30)) {
+            self.0.pop_front();
+        }
+        let minimum = self.0.front().map_or(tip, |(_, h)| h.saturating_sub(1));
+        parent.max(minimum)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Target {
     pub head: BlockInfo,
     pub parent_s: u64,
+    pub child_p_height: u64,
     pub delay_ms: u64,
     pub validators: Arc<ValidatorSet>,
 }
@@ -71,7 +96,7 @@ impl Target {
     }
 
     // Only the next block's parent is known. Project subsequent parents at
-    // the current P height and freeze the last voted minimum delay.
+    // the recommended child P height and freeze the last voted minimum delay.
     pub fn forecast(&self, chain: Id, now_ms: u64, current: &ValidatorSet) -> Vec<ForecastSlot> {
         let mut slots = Vec::new();
         let end = now_ms.saturating_add(30_000);
@@ -174,10 +199,22 @@ mod tests {
     }
 
     #[test]
+    fn builder_height_obeys_parent_and_local_acceptance_window() {
+        let mut recent = RecentP::default();
+        let start = Instant::now();
+        assert_eq!(recent.child_height(start, 10, 8), 10);
+        for height in 11..=75 { recent.accepted(start, height); }
+        let boundary = start + Duration::from_secs(30);
+        assert_eq!(recent.child_height(boundary, 75, 8), 11);
+        assert_eq!(recent.child_height(boundary, 75, 60), 60);
+        assert_eq!(recent.child_height(boundary + Duration::from_nanos(1), 75, 60), 75);
+    }
+
+    #[test]
     fn forecast_first_slot_matches_submission_across_a_missed_turn() {
         let chain = Id([2; 32]);
         let head = BlockInfo { height: 22, time_ms: 100_123, backfill: false, hash: [3; 32], parent: [4; 32], id: [5; 32], parent_id: [6; 32] };
-        let target = Target { head, parent_s: 100, delay_ms: 700, validators: validators(7) };
+        let target = Target { head, parent_s: 100, child_p_height: 50, delay_ms: 700, validators: validators(7) };
         let current = validators(8);
         assert_eq!(target.next(chain, 100_200).unwrap().time_ms, 100_823);
         let slots = target.forecast(chain, 106_000, &current);

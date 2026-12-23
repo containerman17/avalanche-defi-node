@@ -1,5 +1,8 @@
 //! Connecting and advancing the finalized cut share one lock. No socket writes under it.
-use super::socket::Client;
+use super::{
+    socket::Client,
+    template::{Entry, Preferred},
+};
 use crate::wire::{self, Frame};
 use anyhow::{ensure, Context, Result};
 use follower::Forecast;
@@ -48,10 +51,14 @@ impl Head {
 }
 
 struct Candidate {
-    hash: H256,
-    parent: H256,
+    entry: Arc<Entry>,
     bytes: Arc<[u8]>,
     verified: bool,
+}
+
+struct Turn {
+    preferred: Arc<Preferred>,
+    bytes: Arc<[u8]>,
 }
 
 #[derive(Default)]
@@ -60,7 +67,8 @@ pub(super) struct Feed {
     head: Option<Head>,
     // Only the executor's outstanding proposals, in parent-first order.
     pending: Vec<Candidate>,
-    schedule: Option<Arc<[u8]>>,
+    schedule: Option<Turn>,
+    settled_window: VecDeque<Arc<Entry>>,
 }
 
 impl Feed {
@@ -71,7 +79,7 @@ impl Feed {
                 client.offer(block.bytes.clone());
             }
             if let Some(schedule) = &self.schedule {
-                client.offer(schedule.clone());
+                client.offer(schedule.bytes.clone());
             }
         }
         self.clients.retain(|w| w.strong_count() != 0);
@@ -124,23 +132,94 @@ impl Feed {
             clock,
             previous,
         };
+        // The anchor has no receipts. It can be the lower, excluded endpoint only.
+        self.settled_window.push_back(Entry::new(
+            header,
+            head.hash,
+            view.root(),
+            clock,
+            Arc::default(),
+        ));
         self.push(head.frame());
         self.head = Some(head);
-        if let Some(schedule) = self.schedule.clone() {
-            self.broadcast(schedule);
+        if let Some(schedule) = &self.schedule {
+            self.broadcast(schedule.bytes.clone());
         }
         Ok(())
     }
 
     pub fn schedule(&mut self, forecast: &Forecast) {
         let bytes: Arc<[u8]> = Frame::forecast(forecast).finish().into();
-        if self.schedule.as_deref() == Some(&*bytes) {
+        if self.schedule.as_ref().is_some_and(|s| s.bytes == bytes) {
             return;
         }
-        self.schedule = Some(bytes.clone());
+        let preferred = Preferred {
+            inner: forecast.head.hash,
+            outer: forecast.head.id,
+            child_p_height: forecast.child_p_height,
+        };
+        // Time-only updates shouldn't invalidate a request in flight.
+        let preferred = match &self.schedule {
+            Some(s) if *s.preferred == preferred => s.preferred.clone(),
+            _ => Arc::new(preferred),
+        };
+        self.schedule = Some(Turn {
+            preferred,
+            bytes: bytes.clone(),
+        });
         if self.head.is_some() {
             self.broadcast(bytes);
         }
+    }
+
+    pub fn branch(&self, outer: H256) -> Result<Option<(Arc<Preferred>, Vec<Arc<Entry>>)>> {
+        let Some(Turn { preferred, .. }) = &self.schedule else {
+            return Ok(None);
+        };
+        ensure!(preferred.outer == outer, "preference changed");
+        let Some(head) = &self.head else {
+            return Ok(None);
+        };
+        let mut hash = preferred.inner;
+        let mut path = Vec::new();
+        while hash != head.hash {
+            let Some(candidate) = self
+                .pending
+                .iter()
+                .find(|p| p.entry.hash == hash && p.verified)
+            else {
+                return Ok(None);
+            };
+            hash = candidate.entry.parent;
+            path.push(candidate.entry.clone());
+        }
+        let settled = path
+            .first()
+            .map_or_else(|| sae::settle::last_settled(&head.header), |b| b.settled);
+        path.retain(|b| b.height >= settled);
+        path.extend(
+            self.settled_window
+                .iter()
+                .rev()
+                .take_while(|b| b.height >= settled)
+                .cloned(),
+        );
+        if path.last().is_none_or(|b| b.height != settled) {
+            return Ok(None);
+        }
+        path.reverse();
+        Ok(Some((preferred.clone(), path)))
+    }
+
+    pub fn still_preferred(&self, selected: &Arc<Preferred>) -> bool {
+        self.schedule
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(&s.preferred, selected))
+            && (self.head.as_ref().is_some_and(|h| h.hash == selected.inner)
+                || self
+                    .pending
+                    .iter()
+                    .any(|p| p.verified && p.entry.hash == selected.inner))
     }
 
     pub fn unavailable(&mut self) {
@@ -150,10 +229,16 @@ impl Feed {
     }
 
     pub fn executed(&mut self, item: &Executed) {
+        let root = item.proposal_root().expect("live proposal");
         self.pending.push(Candidate {
-            hash: item.block.hash.0,
-            parent: item.block.parent.0,
-            bytes: Frame::executed(item).finish().into(),
+            entry: Entry::new(
+                &item.block.block.header,
+                item.block.hash.0,
+                root,
+                item.clock,
+                item.receipts.clone(),
+            ),
+            bytes: Frame::executed(item, root).finish().into(),
             verified: false,
         });
     }
@@ -163,7 +248,7 @@ impl Feed {
         if let Some(p) = self
             .pending
             .iter_mut()
-            .find(|p| p.hash == hash && !p.verified)
+            .find(|p| p.entry.hash == hash && !p.verified)
         {
             p.verified = true;
             let bytes = p.bytes.clone();
@@ -171,28 +256,46 @@ impl Feed {
         }
     }
 
-    pub fn finalized(&mut self, item: &Executed) -> Result<()> {
+    pub fn finalized(&mut self, item: &Executed, root: H256) -> Result<()> {
         let b = &item.block;
         let head = self
             .head
             .as_mut()
             .context("missing bootstrap before finalization")?;
         head.advance(&b.block.header, b.hash.0, item.clock)?;
-        if b.backfill {
+        let entry = if b.backfill {
             if !self.clients.is_empty() {
-                self.push(Frame::executed(item));
+                self.push(Frame::executed(item, root));
             }
+            Entry::new(
+                &b.block.header,
+                b.hash.0,
+                root,
+                item.clock,
+                item.receipts.clone(),
+            )
         } else {
-            ensure!(
-                self.pending
-                    .iter()
-                    .any(|p| p.hash == b.hash.0 && p.verified),
-                "finalized unknown proposal"
-            );
+            let entry = self
+                .pending
+                .iter()
+                .find(|p| p.entry.hash == b.hash.0 && p.verified)
+                .context("finalized unknown proposal")?
+                .entry
+                .clone();
+            ensure!(entry.root == root, "finalized proposal root changed");
             let mut live = HashSet::from([b.hash.0]);
             self.pending
-                .retain(|p| live.contains(&p.parent) && live.insert(p.hash));
+                .retain(|p| live.contains(&p.entry.parent) && live.insert(p.entry.hash));
+            entry
+        };
+        while self
+            .settled_window
+            .front()
+            .is_some_and(|b| b.height < entry.settled)
+        {
+            self.settled_window.pop_front();
         }
+        self.settled_window.push_back(entry);
         if !self.clients.is_empty() {
             self.push(Frame::finalized(item));
         }

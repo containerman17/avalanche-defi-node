@@ -33,12 +33,19 @@ pub trait Events {
 pub struct Executed {
     pub block: Arc<Blk>,
     pub delta: Delta,
-    pub receipts: Vec<TxResult>,
+    pub receipts: Arc<Vec<TxResult>>,
     pub parent_time: u64,
     pub base_fee: u64,
     pub gas: u64,
     pub clock: GasTime,
     spec: Option<Spec>,
+}
+
+impl Executed {
+    /// Backfill gets its root at publication, live proposals already have one.
+    pub fn proposal_root(&self) -> Option<store::H256> {
+        self.spec.as_ref().map(|s| s.root)
+    }
 }
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
@@ -151,7 +158,7 @@ struct Chain<'a> {
     codes: CodeCache,
     // A header can settle multiple earlier executions together.
     settled_through: u64,
-    pending: BTreeMap<u64, (GasTime, Vec<TxResult>)>,
+    pending: BTreeMap<u64, (GasTime, Arc<Vec<TxResult>>)>,
 }
 
 impl Chain<'_> {
@@ -260,7 +267,7 @@ impl Chain<'_> {
         Ok(Executed {
             block: b,
             delta,
-            receipts: out.result.txs,
+            receipts: Arc::new(out.result.txs),
             parent_time: ph.time,
             base_fee: fee,
             gas,
@@ -279,7 +286,7 @@ impl Chain<'_> {
         );
         self.pending.retain(|height, _| *height > root_owner(h));
         let parent = self.store.finalized().latest();
-        let expected = item.spec.as_ref().map(|s| s.root);
+        let expected = item.proposal_root();
         let events = self.events;
         self.store.publish_final(
             &item.delta.writes,

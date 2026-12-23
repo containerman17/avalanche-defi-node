@@ -9,7 +9,7 @@ use crate::pengine::{p_tip_text, parse_p, read_p_tip, PEnv, PSt, PState, P_CHAIN
 use crate::sample::{sample, Rng};
 use crate::sched::{min_delay_ms, quantiles_us, Aimed, Pacer, Scheduler, Slot};
 use crate::network::Network;
-use crate::events::{BootstrapWeights, Target};
+use crate::events::{BootstrapWeights, RecentP, Target};
 use crate::{pvm, ArchiveMeta, BlockInfo, Cmd, Forecast, Shared};
 use alloy_primitives::B256;
 use anyhow::{anyhow, bail, ensure, Result};
@@ -115,6 +115,7 @@ struct CB {
     height: u64,
     ts: u64,
     ph: u64,
+    epoch: Option<(u64, u64, i64)>,
     raw: Arc<Vec<u8>>,
     eth: B256,
     eth_parent: B256,
@@ -226,7 +227,8 @@ fn parse_c(raw: Vec<u8>, recv_ns: u64, min_ts: u64) -> Result<CB, String> {
     let stamp_ms = h.time_milliseconds.unwrap_or(h.time.saturating_mul(1000));
     let mde = h.min_delay_excess;
     let (id, parent, ts, ph, height, eth_parent) = (Id(e.id), Id(e.parent), e.ts, e.p_height, h.number, h.parent_hash);
-    Ok(CB { id, parent, height, ts, ph, raw: Arc::new(raw), eth, eth_parent, stamp_ms, mde, recv_ns, st: St::Unverified, cblock: cb, put_ns: buddy::clock::wall_ns(), tries: 0, verify_ns: 0, archive: None })
+    let epoch = e.epoch.filter(|epoch| *epoch != (0, 0, 0));
+    Ok(CB { id, parent, height, ts, ph, epoch, raw: Arc::new(raw), eth, eth_parent, stamp_ms, mde, recv_ns, st: St::Unverified, cblock: cb, put_ns: buddy::clock::wall_ns(), tries: 0, verify_ns: 0, archive: None })
 }
 
 fn blk_of(b: &mut CB, backfill: bool) -> Result<Arc<Blk>, String> {
@@ -298,6 +300,7 @@ pub struct Counters {
 pub struct CEnv {
     shared: Arc<Shared>,
     forecast_at: Option<(Instant, u64)>,
+    recent_p: RecentP,
     net: Arc<dyn Wire>,
     chain: Id,
     /// network of `chain` (Fuji for an unknown chain, as before)
@@ -367,6 +370,7 @@ impl CEnv {
         CEnv {
             shared: Arc::new(Shared::default()),
             forecast_at: None,
+            recent_p: RecentP::default(),
             network: Network::of_chain(&chain).unwrap_or(Network::Fuji),
             net,
             chain,
@@ -577,6 +581,12 @@ impl CEnv {
         self.blocks.get(id).map(|b| b.height).or_else(|| self.acc.height(id))
     }
 
+    pub(crate) fn apply_p(&mut self, inner: &[u8]) -> pchain::Result<u64> {
+        let height = self.pc.apply(inner)?;
+        self.recent_p.accepted(Instant::now(), height);
+        Ok(height)
+    }
+
     fn forecast(&mut self, changed: bool) {
         let ph = self.pc.height();
         if !changed && self.forecast_at.is_some_and(|(t, prev)| prev == ph && t.elapsed() < Duration::from_millis(250)) {
@@ -586,11 +596,14 @@ impl CEnv {
             self.shared.clear_target();
             return;
         };
-        self.forecast_at = Some((Instant::now(), ph));
-        let current = self.pc.validators(ph);
+        let now = Instant::now();
+        self.forecast_at = Some((now, ph));
+        let child_p_height = self.recent_p.child_height(now, ph, head.ph);
+        let current = self.pc.validators(child_p_height);
         let target = current.as_ref().and_then(|_| self.pc.validators(head.ph)).map(|validators| Target {
             head: head.info(false),
             parent_s: head.ts,
+            child_p_height,
             delay_ms: head.mde.map_or(1000, min_delay_ms),
             validators,
         });
@@ -601,7 +614,10 @@ impl CEnv {
             (Some(target), Some(current)) => target.forecast(self.chain, avanet::now_ns() / 1_000_000, &current),
             _ => Vec::new(),
         };
-        o.schedule(Forecast { head: head.info(false), p_height: ph, slots });
+        o.schedule(Forecast {
+            head: head.info(false), parent_time_s: head.ts, parent_p_height: head.ph,
+            parent_epoch: head.epoch, p_height: ph, child_p_height, slots,
+        });
     }
 
     fn prune(&mut self) {
@@ -1761,7 +1777,7 @@ impl Follower {
                     (b.ts, b.ph, b.epoch) = (ts, ph, ep);
                 }
             }
-            self.env.pc.apply(&b.inner).map_err(|e| anyhow!("P bootstrap: block {h} {} does not apply: {e}", short(&b.id)))?;
+            self.env.apply_p(&b.inner).map_err(|e| anyhow!("P bootstrap: block {h} {} does not apply: {e}", short(&b.id)))?;
             if let Some(w) = &mut self.weights {
                 if let Some(set) = self.env.pc.validators(h) { w.capture(h, set); }
             }

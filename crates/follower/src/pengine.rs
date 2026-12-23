@@ -277,7 +277,7 @@ impl Env for PEnv<'_> {
         let id = Id(id.0);
         let Some(b) = self.p.blocks.get_mut(&id) else { return };
         b.st = PSt::Accepted;
-        match self.c.pc.apply(&b.inner) {
+        match self.c.apply_p(&b.inner) {
             Ok(h) => {
                 self.p.last_acc = (id, h);
                 self.p.accepted += 1;

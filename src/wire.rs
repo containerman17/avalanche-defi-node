@@ -8,6 +8,7 @@ use store::{Account, AcctChange};
 // Old clients must never accidentally submit an unguarded batch.
 pub const READ: u8 = 0x10;
 pub const SEND: u8 = 0x11;
+pub const TEMPLATE: u8 = 0x12;
 
 pub const ACCOUNT: u8 = 1;
 pub const SLOT: u8 = 2;
@@ -73,10 +74,21 @@ impl Frame {
     pub fn forecast(s: &Forecast) -> Self {
         let mut f = Self::new(TURN, 0);
         f.bytes(&s.head.hash);
-        // This suffix is the exact guard a client copies to SEND.
-        if let Some(slot) = s.slots.first() {
-            f.bytes(&slot.proposer);
+        f.bytes(&s.head.id);
+        f.num(s.parent_time_s);
+        f.num(s.parent_p_height);
+        let (height, number, start) = s.parent_epoch.unwrap_or_default();
+        f.num(height);
+        f.num(number);
+        f.bytes(&start.to_le_bytes());
+        f.num(s.p_height);
+        f.num(s.child_p_height);
+        f.count(s.slots.len());
+        for slot in &s.slots {
+            f.num(slot.height);
+            f.num(slot.time_ms);
             f.num(slot.slot);
+            f.bytes(&slot.proposer);
         }
         f
     }
@@ -86,7 +98,7 @@ impl Frame {
         self.num(clock.excess);
     }
 
-    pub fn executed(item: &Executed) -> Self {
+    pub fn executed(item: &Executed, root: store::H256) -> Self {
         let d = &item.delta;
         let mut f = Self::new(EXECUTED, 0);
         f.byte(u8::from(item.block.backfill));
@@ -115,6 +127,7 @@ impl Frame {
             f.bytes(hash);
             f.blob(code);
         }
+        f.bytes(&root);
         f
     }
 
@@ -123,7 +136,7 @@ impl Frame {
         f.bytes(&item.block.hash.0);
         // EXECUTED already carries each signed transaction in receipt order.
         f.count(item.receipts.len());
-        for tx in &item.receipts {
+        for tx in item.receipts.iter() {
             f.receipt(tx.status, tx.gas_used, tx.receipt.logs());
         }
         f

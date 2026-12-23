@@ -1,4 +1,4 @@
-use super::{Hub, State};
+use super::Hub;
 use crate::wire::*;
 use anyhow::{bail, ensure, Context, Result};
 use follower::TxOut;
@@ -104,7 +104,7 @@ impl Listener {
                         });
                         hub.feed.lock().unwrap().connect(&client);
                         let c = client.clone();
-                        let state = hub.state.clone();
+                        let hub = hub.clone();
                         let tx = tx.clone();
                         let task = thread::spawn(move || {
                             thread::scope(|s| {
@@ -130,7 +130,7 @@ impl Listener {
                                 let jobs = Arc::new(Mutex::new(jobs));
                                 for _ in 0..2 {
                                     let jobs = jobs.clone();
-                                    let (state, tx) = (&state, &tx);
+                                    let (hub, tx) = (&hub, &tx);
                                     s.spawn(move || {
                                         while !c.dead.load(Acquire) {
                                             let Ok(data) = jobs.lock().unwrap().recv() else {
@@ -142,7 +142,7 @@ impl Listener {
                                             let id =
                                                 u64::from_le_bytes(data[1..9].try_into().unwrap());
                                             let answer = match request(
-                                                state,
+                                                hub,
                                                 tx.as_ref(),
                                                 id,
                                                 data[0],
@@ -212,11 +212,12 @@ impl Drop for Listener {
     }
 }
 
-fn request(state: &State, tx: Option<&TxOut>, id: u64, kind: u8, mut body: &[u8]) -> Result<Frame> {
+fn request(hub: &Hub, tx: Option<&TxOut>, id: u64, kind: u8, mut body: &[u8]) -> Result<Frame> {
     ensure!(id != 0, "reserved id");
     let mut f = Frame::new(RESULT, id);
     match kind {
         READ => {
+            let state = &hub.state;
             let n = u64::from_le_bytes(take(&mut body)?);
             let Some(view) = state.views.get(n) else {
                 return Ok(Frame::new(
@@ -252,6 +253,12 @@ fn request(state: &State, tx: Option<&TxOut>, id: u64, kind: u8, mut body: &[u8]
                 ensure!(f.0.len() <= MAX_RESPONSE, "batch response too large");
             }
         }
+        TEMPLATE => {
+            let outer = take(&mut body)?;
+            let ms = u64::from_le_bytes(take(&mut body)?);
+            ensure!(body.is_empty(), "trailing bytes");
+            return super::template::request(hub, tx, id, outer, ms);
+        }
         SEND => {
             let tx = tx.context("network is offline")?;
             let parent = take(&mut body)?;
@@ -281,6 +288,7 @@ fn request(state: &State, tx: Option<&TxOut>, id: u64, kind: u8, mut body: &[u8]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::State;
     use store::{Account, AccountWrite, AcctChange, BlockWrites, Config, Store};
 
     fn receive(s: &mut UnixStream) -> Result<Vec<u8>> {
@@ -317,10 +325,26 @@ mod tests {
             s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             s
         }
+        fn template(s: &mut UnixStream, id: [u8; 32], ms: u64) -> Result<Vec<u8>> {
+            let mut request = Frame::new(TEMPLATE, 42);
+            request.bytes(&id);
+            request.num(ms);
+            s.write_all(&request.finish())?;
+            let reply = receive(s)?;
+            assert_eq!(&reply[1..9], &42u64.to_le_bytes());
+            Ok(reply)
+        }
         let mut early = connect(&path);
         // Synchronize with accept before feeding the anchor.
         early.write_all(&Frame::new(1, 1).finish())?;
         assert_eq!(receive(&mut early)?[0], ERROR);
+        assert_eq!(template(&mut early, [0; 32], 345605000)?[0], NOT_READY);
+        for n in [39, 41] {
+            let mut bad = Frame::new(TEMPLATE, 43);
+            bad.bytes(&vec![0; n]);
+            early.write_all(&bad.finish())?;
+            assert_eq!(receive(&mut early)?[0], ERROR);
+        }
         struct Source<'a> {
             hub: &'a Hub,
             path: &'a Path,
@@ -341,7 +365,11 @@ mod tests {
                     self.hub.verified(self.tip, true);
                     self.hub.schedule(Forecast {
                         head: self.tip,
+                        parent_time_s: 345600,
+                        parent_p_height: 1,
+                        parent_epoch: Some((1, 42, 345000)),
                         p_height: 3,
+                        child_p_height: 2,
                         slots: vec![ForecastSlot {
                             height: 4,
                             time_ms: 345601000,
@@ -363,9 +391,20 @@ mod tests {
                     let schedule = receive(&mut s).unwrap();
                     assert_eq!(block[0], EXECUTED);
                     assert_eq!(schedule[0], TURN);
-                    assert_eq!(schedule.len(), 9 + 32 + 20 + 8);
-                    assert_eq!(&schedule[41..61], &[7; 20]);
+                    assert_eq!(schedule.len(), 9 + 124 + 44);
+                    assert_eq!(&schedule[41..73], &self.tip.id);
+                    assert_eq!(&schedule[157..], &[7; 20]);
                     assert_eq!(&schedule[9..41], &hash.0);
+                    assert_eq!(&schedule[89..97], &1u64.to_le_bytes());
+                    assert_eq!(&schedule[97..105], &42u64.to_le_bytes());
+                    assert_eq!(&schedule[105..113], &345000i64.to_le_bytes());
+                    let reply = template(&mut s, self.tip.id, 345605000).unwrap();
+                    assert_eq!((reply[0], reply.len()), (RESULT, 9 + 384));
+                    assert_eq!(&reply[9..17], &3u64.to_le_bytes());
+                    assert_eq!(&reply[17..49], &block[block.len() - 32..]);
+                    assert_eq!(&reply[73..105], &store::EMPTY_ROOT);
+                    assert_eq!(&reply[105..361], &[0; 256]);
+                    assert_eq!(&reply[385..], &2u64.to_le_bytes());
                     self.later = Some((s, block, schedule));
                 }
             }
@@ -439,6 +478,10 @@ mod tests {
         assert_eq!(receive(&mut early)?[0], HEAD);
         let backfill = receive(&mut early)?;
         assert_eq!((backfill[0], backfill[9]), (EXECUTED, 1));
+        assert_eq!(
+            &backfill[backfill.len() - 32..],
+            &history.block(2)?.unwrap().root
+        );
         let backfill_final = receive(&mut early)?;
         assert_eq!(backfill_final[0], FINALIZED);
         assert_eq!(&backfill_final[9..41], &history.block(2)?.unwrap().hash);
@@ -447,6 +490,7 @@ mod tests {
         assert_eq!(live[9], 0);
         let raw = history.block(3)?.unwrap().inner;
         assert_eq!(&live[38..38 + raw.len()], &raw);
+        assert_eq!(&live[live.len() - 32..], &db.root());
         assert_eq!(receive(&mut early)?, schedule);
         let finality = receive(&mut early)?;
         assert_eq!(receive(&mut mid)?, finality);
@@ -469,6 +513,45 @@ mod tests {
             tip.hash
         );
         assert_eq!(receive(&mut late)?, schedule);
+        let min = tip.time_ms
+            + scheduler::min_delay_ms(
+                sae::header::decode_block(&raw)?
+                    .header
+                    .min_delay_excess
+                    .unwrap(),
+            );
+        assert_eq!(template(&mut late, tip.id, min - 1)?[0], ERROR);
+        let now = template(&mut late, tip.id, min)?;
+        assert_eq!(&now[9..17], &2u64.to_le_bytes());
+        let selected = hub.feed.lock().unwrap().branch(tip.id)?.unwrap().0;
+        let mut updated = Forecast {
+            head: tip,
+            parent_time_s: 345600,
+            parent_p_height: 1,
+            parent_epoch: Some((1, 42, 345000)),
+            p_height: 3,
+            child_p_height: 2,
+            slots: vec![],
+        };
+        hub.schedule(updated.clone());
+        let no_slots = receive(&mut late)?;
+        assert_eq!((no_slots[0], no_slots.len()), (TURN, 9 + 124));
+        assert!(hub.feed.lock().unwrap().still_preferred(&selected));
+        updated.head.id = [99; 32];
+        hub.schedule(updated.clone());
+        let switched = receive(&mut late)?;
+        assert_eq!(&switched[9..41], &tip.hash);
+        assert_eq!(&switched[41..73], &updated.head.id);
+        assert_eq!(template(&mut late, tip.id, 345605000)?[0], ERROR);
+        updated.head.id = tip.id;
+        hub.schedule(updated.clone());
+        assert_eq!(receive(&mut late)?, no_slots);
+        assert!(!hub.feed.lock().unwrap().still_preferred(&selected));
+        hub.unavailable();
+        assert_eq!(receive(&mut late)?, [TURN, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(template(&mut late, tip.id, 345605000)?[0], NOT_READY);
+        hub.schedule(updated);
+        assert_eq!(receive(&mut late)?, no_slots);
         hub.reset();
         assert!(receive(&mut late).is_err());
         drop(server);

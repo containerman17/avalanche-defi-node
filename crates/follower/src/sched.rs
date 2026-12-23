@@ -373,8 +373,11 @@ mod pacer_tests {
         let set = pchain::ValidatorSet::new(&[(pchain::NodeId([9; 20]), 42)].into());
         *shared.target.lock().unwrap() = Some(Target {
             head: BlockInfo { height: 11, time_ms: 0, hash: [3; 32], parent: [4; 32], id: [5; 32], parent_id: [6; 32], backfill: false },
-            parent_s: 0, delay_ms: 700, validators: Arc::new(set),
+            parent_s: 0, child_p_height: 50, delay_ms: 700, validators: Arc::new(set),
         });
+        assert!(out.is_preferred([5; 32], 50));
+        assert!(!out.is_preferred([3; 32], 50));
+        assert!(!out.is_preferred([5; 32], 51));
         assert!(out.submit(&[&a, &[0xff; 9]]).is_err());
         let mut wrong = b;
         wrong[4] = 0x6a;

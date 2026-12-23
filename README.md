@@ -1,10 +1,10 @@
 # avalanche-defi-node
 
-Rust Avalanche C-Chain state server for Linux. The native follower tracks P-Chain validators and C-Chain consensus. It executes SAE blocks locally, publishes finalized state through one Unix socket and can retain a weekly archive. Mainnet and Fuji only. The binary interface is in [src/wire.rs](src/wire.rs) and [src/server](src/server). The crate re-exports its component libraries.
+Rust Avalanche C-Chain state server for Linux. The native follower tracks P-Chain validators and C-Chain consensus. It executes SAE blocks locally, serves bots and block builders over one Unix socket and can retain a weekly archive. Mainnet and Fuji only. The binary interface is in [src/wire.rs](src/wire.rs) and [src/server](src/server). The crate re-exports its component libraries.
 
 ## Start a mainnet node
 
-Each commit on `main` [builds a Linux amd64 image](https://github.com/containerman17/avalanche-defi-node/actions/workflows/container.yml). Use the full Git commit SHA as the image tag to pin a build. The `latest` tag follows the head of `main` after the startup check passes.
+Each commit on `main` [builds a Linux amd64 image](https://github.com/containerman17/avalanche-defi-node/actions/workflows/container.yml). Use the full Git commit SHA as the image tag to pin a build. The `latest` tag follows the head of `main` after the startup check passes. Pull the new image and recreate the container to upgrade a running node.
 
 ```sh
 docker run --name defi-node --volume defi-state:/state \
@@ -25,7 +25,7 @@ cargo build --release --locked --bin defi-node
 target/release/defi-node --db state --allow-mainnet
 ```
 
-**Temporary default through December 20, 2026 (JST).** An empty mainnet directory automatically downloads the [December 19 checkpoint at height 103,522,238](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/temporary-until-2026-12-20/manifest.json). It is outside the rolling catalog while the publisher catches up. This build keeps that URL until updated. Each worker needs its own writable directory and about 66 GB plus room for catch-up and growth. Restarts reuse the existing database.
+**Temporary pruned default.** An empty mainnet directory automatically downloads the [December 19 checkpoint at height 103,522,238](https://pub-afa167e956d842b1906fe3338b43f643.r2.dev/mainnet/firewood9000/v2/temporary-until-2026-12-20/manifest.json). It is outside the rolling catalog while the publisher catches up. The December 20 date in the path is a label. This build still uses that URL. Each worker needs its own writable directory and about 66 GB plus room for catch-up and growth. Restarts reuse the existing database.
 
 In a container, mount a writable parent directory at `/state` and pass `--db /state/db`. First restore creates a sibling staging directory and renames it into place. A mount directly at the database path prevents that rename.
 
@@ -75,7 +75,9 @@ A separate consumer can take completed directories. Ignore dotfiles and preserve
 
 ## Socket
 
-Use `--socket /shared/state.sock` for trusted local clients. Mount the parent directory into each container. The socket is mode `0660`. Each connection gets its own bounded queue, the same events and concurrent replies. Upgrade readers together with the server. Old request codes are rejected.
+Use `--socket /shared/state.sock` for trusted local clients. Mount the parent directory into each container. The socket is mode `0660`. Each connection gets its own bounded queue, the same events and concurrent replies. Bots and builders use the same four events and three requests. There are no modes or subscriptions. Skip unwanted data by frame length.
+
+**Wire upgrade from `de6b3fd`.** Update readers together with the server. TURN is now a full forecast and EXECUTED ends with a state root. Rebuild the existing SEND guard from the first forecast entry. HEAD, FINALIZED, READ and SEND retain their encodings. No database migration is required.
 
 All integers are little endian except 32-byte EVM values, which are big endian. A frame is a u32 length excluding itself, a u8 kind, a u64 request ID and a payload. Events use ID zero. Give each outstanding request a distinct nonzero ID. Match replies by ID even when events or other replies arrive first. A blob is a u32 length and that many bytes. Counts are u32, flags are u8 and hashes are 32 bytes.
 
@@ -84,9 +86,9 @@ All integers are little endian except 32-byte EVM values, which are big endian. 
 | Kind | Payload in wire order |
 |---|---|
 | `0x90 HEAD` | Post-block clock, finalized header RLP blob, remaining prior hashes in descending height order |
-| `0x91 EXECUTED` | Backfill flag, post-block clock, exact inner block RLP blob, state changes |
+| `0x91 EXECUTED` | Backfill flag, post-block clock, exact inner block RLP blob, state changes, post-execution state root (32 bytes) |
 | `0x92 FINALIZED` | Inner block hash, receipt count, receipts in transaction order |
-| `0x93 TURN` | Preferred inner hash, next proposer ID (20 bytes), slot u64. Only the hash if unroutable. Empty if preference was lost. |
+| `0x93 TURN` | Preferred parent and rolling 30-second forecast, or empty to withdraw preference |
 
 Read HEAD once the node has validated the checkpoint context. The header gives height H and H−1's hash. The remaining hashes run from H−2 down through max(0, H−256). The clock is three u64 values in order, seconds, fraction and excess. Recover its configuration from the matching header's target and minimum price exponents. For the actual execution base fee, use `sae::clock::step(&parent_clock, &header, 0)?.base_fee`. The signed header carries a bound.
 
@@ -94,16 +96,37 @@ Outstanding verified executions follow HEAD in parent-first order, then the curr
 
 FINALIZED streams one receipt per transaction in the matching EXECUTED block, including failed transactions and backfill. An empty block has a zero count. Each receipt contains a status byte (1 success, 0 failure), billed gas used by this transaction as u64, then a log count and the logs in execution order. Each log contains the emitting address (20 bytes), topic count, topics (32 bytes each) and a data blob. All counts and blob lengths are u32. Match transactions by position and number logs consecutively from zero across the block. Readers that only need the hash can skip the rest of the frame. Live receipts work with HTTP disabled.
 
-State changes start with an account count. For each account read address (20 bytes), change (u8, 0 unchanged, 1 deleted, 2 set), account only for 2, storage wipe flag, slot count and pairs of normalized slot and value (32 bytes each). Apply wipes before assignments. Zero clears a slot. Finish with a code count and pairs of code hash and deployed runtime code blob. An account is nonce u64, balance (32 bytes), code hash and multicoin flag.
+State changes start with an account count. For each account read address (20 bytes), change (u8, 0 unchanged, 1 deleted, 2 set), account only for 2, storage wipe flag, slot count and pairs of normalized slot and value (32 bytes each). Apply wipes before assignments. Zero clears a slot. Finish with a code count and pairs of code hash and deployed runtime code blob. An account is nonce u64, balance (32 bytes), code hash and multicoin flag. After the last code pair, read the block's own execution root. The state root inside the RLP header can belong to an earlier settled block.
 
 Only finalized state can be read. Apply branch writes locally. A client must check freshness and wait for its own prerequisites before acting. On disconnect, discard speculation and the previous turn, reconnect and rebuild from the new HEAD. The server disconnects slow readers and resets connections when it loses the active proposal graph. Finalized events from before HEAD are available only through retained HTTP data. A pruned `--serve-only` checkpoint has no header feed. Use HTTP `eth_blockNumber` to select its fixed height.
+
+### TURN
+
+Each TURN replaces the previous forecast in full. An empty payload clears both parent and route. With a parent and zero entries, clear the route. Offsets below start at the first payload byte, after kind and request ID.
+
+| Offset | Field | Encoding |
+|---|---|---|
+| 0 | Preferred C-Chain inner hash | 32 bytes |
+| 32 | Preferred ProposerVM wrapper ID | 32 bytes |
+| 64 | Parent wrapper Unix time in seconds | u64 |
+| 72 | Parent wrapper P-Chain height | u64 |
+| 80 | Parent Granite epoch P height, epoch number, start Unix seconds | u64, u64, i64. All zero when absent |
+| 104 | Observed P-Chain tip | u64 |
+| 112 | Recommended P-Chain height for the child wrapper | u64 |
+| 120 | Entry count | u32 |
+| 124 | Forecast entries | 44 bytes each |
+
+Each entry is C-Chain height u64, projected Unix milliseconds u64, proposer slot u64 and raw proposer node ID (20 bytes). The first entry uses the parent's validator set at the earliest eligible time at or after now. Later entries assume minimum spacing, the same delay vote and the recommended child validator set. The recommendation uses the local PlatformVM acceptance window and never goes below the parent P height. It can lag the observed tip.
+
+A time refresh can change projections without changing the first proposer. Bots can ignore refreshes when the inner hash, first proposer and first slot stay the same. Builders must also track the outer ID. Two different wrappers can share an inner hash.
 
 ### Requests
 
 | Kind | Request payload | Success payload |
 |---|---|---|
 | `0x10 READ` | Exact finalized height u64, count, tagged keys | Values in request order |
-| `0x11 SEND` | Complete 60-byte TURN payload, count, signed transaction blobs | Local write time in Unix ns, u64 |
+| `0x11 SEND` | Preferred inner hash, first proposer ID (20 bytes), first slot u64, count, signed transaction blobs | Local write time in Unix ns, u64 |
+| `0x12 TEMPLATE` | Preferred outer ID (32 bytes), candidate C-Chain Unix milliseconds u64 | 384 bytes of settlement and pricing data |
 
 | READ tag | Key | Value |
 |---|---|---|
@@ -111,9 +134,29 @@ Only finalized state can be read. Apply branch writes locally. A client must che
 | 2 | Address (20 bytes), normalized slot (32 bytes) | Value (32 bytes), zero for absent storage |
 | 3 | Runtime code hash | Presence flag, then code blob if present |
 
-Replies are `0x40` success, `0x41` error with a UTF-8 blob, `0x42` future height, `0x43` expired height or `0x44` uncertain write. Only success and error carry payloads. Requests are limited to 4 MiB. READ takes 1 to 65,536 keys in one pinned view and returns up to 32 MiB. Use HTTP for historical reads beyond the live window.
+Replies are `0x40` success, `0x41` error with a UTF-8 blob, `0x42` future height or template context unavailable, `0x43` expired height or `0x44` uncertain write. Only success and error carry payloads. Requests are limited to 4 MiB. READ takes 1 to 65,536 keys in one pinned view and returns up to 32 MiB. Use HTTP for historical reads beyond the live window.
 
-SEND takes 1 to 4,096 signed transactions within the network message limit. The writer checks the preferred parent, proposer and slot after acquiring the peer connection. It makes one ordered PushGossip attempt without retry or fallback. An error reply means refusal before writing. An uncertain write or lost reply may already have reached the peer. Local write success guarantees neither inclusion nor execution order.
+For a nonempty forecast with at least one entry, the 60-byte SEND guard is `turn[0:32] + turn[148:168] + turn[140:148]` using half-open byte slices of the payload. SEND takes 1 to 4,096 signed transactions within the network message limit. The writer checks the preferred parent, proposer and slot after acquiring the peer connection. It makes one ordered PushGossip attempt without retry or fallback. An error reply means refusal before writing. An uncertain write or lost reply may already have reached the peer. Local write success guarantees neither inclusion nor execution order.
+
+### TEMPLATE
+
+Use the exact preferred wrapper ID and the timestamp intended for the child. The node selects the last execution finished by candidate time minus five seconds on that branch. It can use verified ancestors awaiting finality. The receipt trie and bloom cover only blocks newly settled since the parent, in block and transaction order.
+
+| Success offset | Field | Encoding |
+|---|---|---|
+| 0 | Settled C-Chain height | u64 |
+| 8 | State root after that execution | 32 bytes |
+| 40 | Settled clock seconds, numerator and excess | 3 × u64 |
+| 64 | Receipts root | 32 bytes |
+| 96 | Logs bloom | 256 bytes |
+| 352 | Child gas limit | u64 |
+| 360 | Worst-case base fee for the signed header | u64 |
+| 368 | Actual base fee for local EVM execution | u64 |
+| 376 | Recommended child P-Chain height | u64 |
+
+The server rechecks preference and the child P height after computing the result. A stale wrapper, a changed preference during calculation, a candidate before the minimum delay or a full gas queue returns `0x41`. Missing preference, pending execution or an incomplete settlement window after startup returns `0x42`. Wait for fresh context before retrying.
+
+For a pre-signing check, request TEMPLATE again with the same wrapper and time. Enforce your own deadline, compare the recommendation and discard the result on a conflicting TURN or a disconnect. A reply cannot reserve a proposer slot or guarantee future preference. The builder chooses transactions, executes them locally, constructs the child epoch and signs. No template is broadcast.
 
 ## HTTP JSON-RPC
 
